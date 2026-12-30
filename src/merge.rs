@@ -1,3 +1,5 @@
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
 use quick_xml::events::{BytesEnd, BytesStart, BytesText, Event};
 use quick_xml::{Reader, Writer};
 use std::collections::{BTreeMap, BTreeSet};
@@ -293,6 +295,365 @@ fn split_ulysses_paragraphs(xml: &str) -> Option<(String, Vec<String>, String)> 
     }
 }
 
+fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Find the byte span `(start, end)` of the opening or self-closing `<sheet ...>` tag,
+/// respecting quoted attribute values.
+pub(crate) fn find_sheet_open_tag(text: &str) -> Option<(usize, usize, bool)> {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let rel = text[i..].find("<sheet")?;
+        let start = i + rel;
+        let after = start + 6;
+        if after < bytes.len() {
+            let next = bytes[after];
+            if !matches!(next, b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n') {
+                i = after;
+                continue;
+            }
+        }
+        let mut quote: Option<u8> = None;
+        let mut j = after;
+        while j < bytes.len() {
+            let b = bytes[j];
+            if let Some(q) = quote {
+                if b == q {
+                    quote = None;
+                }
+            } else if b == b'"' || b == b'\'' {
+                quote = Some(b);
+            } else if b == b'>' {
+                let before = text[after..j].trim_end();
+                let self_closing = before.ends_with('/');
+                return Some((start, j + 1, self_closing));
+            }
+            j += 1;
+        }
+        return None;
+    }
+    None
+}
+
+fn normalize_sheet_open_tag(prefix: &str) -> (String, Option<String>) {
+    if let Some((start, end, self_closing)) = find_sheet_open_tag(prefix) {
+        let raw_tag = prefix[start..end].to_string();
+        let norm_tag = if self_closing { "<sheet/>" } else { "<sheet>" };
+        let mut norm = String::with_capacity(prefix.len());
+        norm.push_str(&prefix[..start]);
+        norm.push_str(norm_tag);
+        norm.push_str(&prefix[end..]);
+        (norm, Some(raw_tag))
+    } else {
+        (prefix.to_string(), None)
+    }
+}
+
+/// Validate a Ulysses `Content.xml` file and return all referenced media IDs.
+/// Rejects empty input, invalid UTF-8, malformed/unbalanced XML, non-`sheet` root,
+/// and empty or unsafe media reference IDs.
+pub fn validate_ulysses_content_xml(bytes: &[u8]) -> std::result::Result<Vec<String>, String> {
+    if bytes.is_empty() {
+        return Err("Content.xml is empty".into());
+    }
+    let text = std::str::from_utf8(bytes).map_err(|e| format!("Content.xml invalid UTF-8: {e}"))?;
+    let mut reader = Reader::from_str(text);
+    reader.config_mut().check_end_names = true;
+    let mut buf = Vec::new();
+    let mut depth: usize = 0;
+    let mut saw_root = false;
+    let mut capture_media = false;
+    let mut media_buf = String::new();
+    let mut media_refs = Vec::new();
+
+    let is_media_elem = |e: &BytesStart<'_>| -> bool {
+        let ln = e.local_name();
+        let name = ln.as_ref();
+        if name == b"attribute" {
+            for attr in e.attributes().flatten() {
+                if attr.key.as_ref() == b"identifier" {
+                    if let Ok(v) = attr.unescape_value() {
+                        if v.as_ref() == "image" {
+                            return true;
+                        }
+                    }
+                }
+            }
+        } else if name == b"attachment" {
+            for attr in e.attributes().flatten() {
+                if attr.key.as_ref() == b"type" {
+                    if let Ok(v) = attr.unescape_value() {
+                        if v.as_ref() == "image" || v.as_ref() == "file" {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    };
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                if depth == 0 {
+                    if saw_root {
+                        return Err("Content.xml has multiple root elements".into());
+                    }
+                    if e.local_name().as_ref() != b"sheet" {
+                        return Err("Content.xml root element is not <sheet>".into());
+                    }
+                    saw_root = true;
+                }
+                if is_media_elem(&e) {
+                    capture_media = true;
+                    media_buf.clear();
+                }
+                depth += 1;
+            }
+            Ok(Event::Empty(e)) => {
+                if depth == 0 {
+                    if saw_root {
+                        return Err("Content.xml has multiple root elements".into());
+                    }
+                    if e.local_name().as_ref() != b"sheet" {
+                        return Err("Content.xml root element is not <sheet>".into());
+                    }
+                    saw_root = true;
+                }
+                if is_media_elem(&e) {
+                    return Err("Content.xml contains empty media reference".into());
+                }
+            }
+            Ok(Event::Text(t)) => {
+                if capture_media {
+                    let s = t
+                        .unescape()
+                        .map_err(|e| format!("Content.xml invalid entity: {e}"))?;
+                    media_buf.push_str(&s);
+                }
+            }
+            Ok(Event::CData(c)) => {
+                if capture_media {
+                    media_buf.push_str(&String::from_utf8_lossy(c.as_ref()));
+                }
+            }
+            Ok(Event::End(e)) => {
+                if depth == 0 {
+                    return Err("Content.xml has unexpected closing tag".into());
+                }
+                if capture_media
+                    && matches!(e.local_name().as_ref(), b"attribute" | b"attachment")
+                {
+                    let id = media_buf.trim();
+                    if id.is_empty()
+                        || id.contains('/')
+                        || id.contains('\\')
+                        || id.contains('\0')
+                        || id.chars().any(|c| c.is_whitespace())
+                    {
+                        return Err(format!("Content.xml has invalid media reference id: {id:?}"));
+                    }
+                    media_refs.push(id.to_string());
+                    capture_media = false;
+                    media_buf.clear();
+                }
+                depth -= 1;
+            }
+            Ok(Event::Eof) => break,
+            Err(e) => return Err(format!("Content.xml parse error: {e}")),
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    if !saw_root {
+        return Err("Content.xml missing <sheet> root element".into());
+    }
+    if depth != 0 {
+        return Err("Content.xml has unclosed XML elements".into());
+    }
+    Ok(media_refs)
+}
+
+fn split_keywords_list(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for part in raw.split(',') {
+        let t = part.trim();
+        if !t.is_empty() && seen.insert(t.to_string()) {
+            out.push(t.to_string());
+        }
+    }
+    out
+}
+
+fn merge_keywords_3way(base: &[String], local: &[String], remote: &[String]) -> Vec<String> {
+    let base_set: BTreeSet<&str> = base.iter().map(|s| s.as_str()).collect();
+    let local_set: BTreeSet<&str> = local.iter().map(|s| s.as_str()).collect();
+    let remote_set: BTreeSet<&str> = remote.iter().map(|s| s.as_str()).collect();
+
+    let mut removed: BTreeSet<&str> = BTreeSet::new();
+    for k in &base_set {
+        if !local_set.contains(k) || !remote_set.contains(k) {
+            removed.insert(k);
+        }
+    }
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for k in local.iter().chain(remote.iter()) {
+        if !removed.contains(k.as_str()) && seen.insert(k.clone()) {
+            out.push(k.clone());
+        }
+    }
+    out
+}
+
+/// Locate `<attachment type="keywords">...</attachment>` or `<attachment type="keywords"/>`
+/// inside an XML fragment, returning `(elem_start, elem_end, keywords_vec)`.
+fn find_keywords_attachment(xml: &str) -> Option<(usize, usize, Vec<String>)> {
+    let mut reader = Reader::from_str(xml);
+    // Suffix fragments start at `</string>` (whose opening tag lives in the prefix).
+    reader.config_mut().check_end_names = false;
+    reader.config_mut().allow_unmatched_ends = true;
+    let mut buf = Vec::new();
+    let mut in_kw = false;
+    let mut kw_start = 0usize;
+    let mut kw_text = String::new();
+
+    let is_kw = |e: &BytesStart<'_>| -> bool {
+        if e.local_name().as_ref() != b"attachment" {
+            return false;
+        }
+        e.attributes().flatten().any(|a| {
+            a.key.as_ref() == b"type"
+                && a.unescape_value()
+                    .map(|v| v.as_ref() == "keywords")
+                    .unwrap_or(false)
+        })
+    };
+
+    loop {
+        let start_pos = reader.buffer_position() as usize;
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) if !in_kw && is_kw(&e) => {
+                in_kw = true;
+                kw_start = start_pos;
+                kw_text.clear();
+            }
+            Ok(Event::Empty(e)) if !in_kw && is_kw(&e) => {
+                let end_pos = reader.buffer_position() as usize;
+                return Some((start_pos, end_pos, Vec::new()));
+            }
+            Ok(Event::Text(t)) if in_kw => {
+                kw_text.push_str(&t.unescape().ok()?);
+            }
+            Ok(Event::CData(c)) if in_kw => {
+                kw_text.push_str(&String::from_utf8_lossy(c.as_ref()));
+            }
+            Ok(Event::End(e)) if in_kw && e.local_name().as_ref() == b"attachment" => {
+                let end_pos = reader.buffer_position() as usize;
+                return Some((kw_start, end_pos, split_keywords_list(&kw_text)));
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    None
+}
+
+fn sanitize_keyword(keyword: &str) -> Option<String> {
+    let mut cleaned = String::with_capacity(keyword.len());
+    let mut prev_space = false;
+    for ch in keyword.chars() {
+        let mapped = if ch == ',' || ch.is_control() || ch.is_whitespace() {
+            ' '
+        } else {
+            ch
+        };
+        if mapped == ' ' {
+            if !prev_space && !cleaned.is_empty() {
+                cleaned.push(' ');
+                prev_space = true;
+            }
+        } else {
+            cleaned.push(mapped);
+            prev_space = false;
+        }
+    }
+    let trimmed = cleaned.trim().to_string();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+/// Inject a conflict tag into Ulysses `Content.xml`'s `<attachment type="keywords">`.
+/// Validates output XML before returning `Some(bytes)`.
+pub fn inject_ulysses_conflict_keyword(bytes: &[u8], keyword: &str) -> Option<Vec<u8>> {
+    let clean_kw = sanitize_keyword(keyword)?;
+    let xml = std::str::from_utf8(bytes).ok()?;
+    let escaped_kw = xml_escape(&clean_kw);
+
+    let out = if let Some((start, end, existing)) = find_keywords_attachment(xml) {
+        let mut updated = existing;
+        if !updated.iter().any(|k| k.trim() == clean_kw) {
+            updated.push(clean_kw);
+        }
+        let body = updated
+            .iter()
+            .map(|k| xml_escape(k))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "{}<attachment type=\"keywords\">{body}</attachment>{}",
+            &xml[..start],
+            &xml[end..]
+        )
+    } else if let Some(idx) = xml.rfind("</attachments>") {
+        format!(
+            "{}<attachment type=\"keywords\">{escaped_kw}</attachment>{}",
+            &xml[..idx],
+            &xml[idx..]
+        )
+    } else if let Some(idx) = xml.rfind("</sheet>") {
+        format!(
+            "{}<attachments><attachment type=\"keywords\">{escaped_kw}</attachment></attachments>{}",
+            &xml[..idx],
+            &xml[idx..]
+        )
+    } else if let Some((start, end, true)) = find_sheet_open_tag(xml) {
+        let raw = &xml[start..end];
+        let expanded_open = format!("{}>", raw.trim_end().trim_end_matches("/>").trim_end());
+        format!(
+            "{}{expanded_open}<attachments><attachment type=\"keywords\">{escaped_kw}</attachment></attachments></sheet>{}",
+            &xml[..start],
+            &xml[end..]
+        )
+    } else {
+        return None;
+    };
+
+    let out_bytes = out.into_bytes();
+    validate_ulysses_content_xml(&out_bytes).ok()?;
+    Some(out_bytes)
+}
+
 fn merge_xml_segment_3way(base: &str, local: &str, remote: &str) -> TextMergeResult {
     if local == remote {
         return TextMergeResult::Merged(local.to_string());
@@ -306,35 +667,172 @@ fn merge_xml_segment_3way(base: &str, local: &str, remote: &str) -> TextMergeRes
     merge_text_3way(base, local, remote)
 }
 
+fn merge_xml_prefix_3way(base: &str, local: &str, remote: &str, remote_wins: bool) -> TextMergeResult {
+    if local == remote {
+        return TextMergeResult::Merged(local.to_string());
+    }
+    if local == base {
+        return TextMergeResult::Merged(remote.to_string());
+    }
+    if remote == base {
+        return TextMergeResult::Merged(local.to_string());
+    }
+    let (nb, bt) = normalize_sheet_open_tag(base);
+    let (nl, lt) = normalize_sheet_open_tag(local);
+    let (nr, rt) = normalize_sheet_open_tag(remote);
+    let merged_norm = match merge_xml_segment_3way(&nb, &nl, &nr) {
+        TextMergeResult::Merged(m) => m,
+        TextMergeResult::Conflict => return TextMergeResult::Conflict,
+    };
+    let chosen_tag = if lt == rt {
+        lt
+    } else if lt == bt {
+        rt
+    } else if rt == bt {
+        lt
+    } else if remote_wins {
+        rt.or(lt)
+    } else {
+        lt.or(rt)
+    };
+    if let (Some(tag), Some((s, e, _))) = (chosen_tag, find_sheet_open_tag(&merged_norm)) {
+        TextMergeResult::Merged(format!("{}{tag}{}", &merged_norm[..s], &merged_norm[e..]))
+    } else {
+        TextMergeResult::Merged(merged_norm)
+    }
+}
+
+fn merge_xml_suffix_3way(base: &str, local: &str, remote: &str) -> TextMergeResult {
+    if local == remote {
+        return TextMergeResult::Merged(local.to_string());
+    }
+    if local == base {
+        return TextMergeResult::Merged(remote.to_string());
+    }
+    if remote == base {
+        return TextMergeResult::Merged(local.to_string());
+    }
+
+    // Special-case `<attachment type="keywords">`: perform 3-way set merge so concurrent
+    // keyword edits on a single XML line never produce a spurious conflict.
+    const KW_PLACEHOLDER: &str = "<attachment type=\"keywords\"/>";
+    let bkw = find_keywords_attachment(base);
+    let lkw = find_keywords_attachment(local);
+    let rkw = find_keywords_attachment(remote);
+
+    let replace_kw = |xml: &str, found: &Option<(usize, usize, Vec<String>)>| -> String {
+        if let Some((s, e, _)) = found {
+            format!("{}{KW_PLACEHOLDER}{}", &xml[..*s], &xml[*e..])
+        } else {
+            xml.to_string()
+        }
+    };
+
+    if let (Some(l), Some(r)) = (&lkw, &rkw) {
+        let sk_b = replace_kw(base, &bkw);
+        let sk_l = replace_kw(local, &lkw);
+        let sk_r = replace_kw(remote, &rkw);
+        let empty = Vec::new();
+        let merged_kws = merge_keywords_3way(
+            bkw.as_ref().map(|x| &x.2).unwrap_or(&empty),
+            &l.2,
+            &r.2,
+        );
+        let sk_merged = if bkw.is_some() {
+            merge_xml_segment_3way(&sk_b, &sk_l, &sk_r)
+        } else if sk_l == sk_r {
+            TextMergeResult::Merged(sk_l)
+        } else {
+            // Handle case where base lacked <attachment type="keywords"> (and maybe <attachments>).
+            let strip_kw = |xml: &str, found: &Option<(usize, usize, Vec<String>)>| -> String {
+                if let Some((s, e, _)) = found {
+                    let s2 = format!("{}{}", &xml[..*s], &xml[*e..]);
+                    s2.replace("<attachments></attachments>", "")
+                } else {
+                    xml.to_string()
+                }
+            };
+            let sb = strip_kw(base, &bkw);
+            let sl = strip_kw(local, &lkw);
+            let sr = strip_kw(remote, &rkw);
+            if sb == sl && sb == sr {
+                TextMergeResult::Merged(sk_l)
+            } else {
+                TextMergeResult::Conflict
+            }
+        };
+        if let TextMergeResult::Merged(skeleton) = sk_merged {
+            let kw_xml = if merged_kws.is_empty() {
+                String::new()
+            } else {
+                let body = merged_kws
+                    .iter()
+                    .map(|k| xml_escape(k))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("<attachment type=\"keywords\">{body}</attachment>")
+            };
+            if let Some(pos) = skeleton.find(KW_PLACEHOLDER) {
+                let mut rebuilt = format!(
+                    "{}{kw_xml}{}",
+                    &skeleton[..pos],
+                    &skeleton[pos + KW_PLACEHOLDER.len()..]
+                );
+                if merged_kws.is_empty() {
+                    rebuilt = rebuilt.replace("<attachments></attachments>", "");
+                }
+                return TextMergeResult::Merged(rebuilt);
+            }
+        }
+    }
+
+    merge_xml_segment_3way(base, local, remote)
+}
+
 /// 3-way paragraph merge for Ulysses `Content.xml`, preserving non-body XML sections
-/// such as `<markup>` and `<attachments>` via 3-way prefix/suffix comparison.
+/// such as `<markup>` and `<attachments>`, normalizing `<sheet ...>` attribute churn,
+/// merging `<attachment type="keywords">`, and failing closed on invalid XML.
 pub fn merge_ulysses_content_xml_3way(
     base: &str,
     local: &str,
     remote: &str,
 ) -> TextMergeResult {
-    if let (Some((bp, bb, bs)), Some((lp, lb, ls)), Some((rp, rb, rs))) = (
+    merge_ulysses_content_xml_3way_with_winner(base, local, remote, true)
+}
+
+/// Like `merge_ulysses_content_xml_3way`, using `remote_wins` to resolve ties in
+/// root `<sheet ...>` opening-tag attributes (such as `app_version`).
+pub fn merge_ulysses_content_xml_3way_with_winner(
+    base: &str,
+    local: &str,
+    remote: &str,
+    remote_wins: bool,
+) -> TextMergeResult {
+    let (Some((bp, bb, bs)), Some((lp, lb, ls)), Some((rp, rb, rs))) = (
         split_ulysses_paragraphs(base),
         split_ulysses_paragraphs(local),
         split_ulysses_paragraphs(remote),
-    ) {
-        let merged_prefix = match merge_xml_segment_3way(&bp, &lp, &rp) {
-            TextMergeResult::Merged(p) => p,
-            TextMergeResult::Conflict => return TextMergeResult::Conflict,
-        };
-        let merged_suffix = match merge_xml_segment_3way(&bs, &ls, &rs) {
-            TextMergeResult::Merged(s) => s,
-            TextMergeResult::Conflict => return TextMergeResult::Conflict,
-        };
-        if let Some(merged_blocks) = merge_units_3way(&bb, &lb, &rb) {
-            return TextMergeResult::Merged(format!(
-                "{merged_prefix}{}{merged_suffix}",
-                merged_blocks.concat()
-            ));
-        }
+    ) else {
+        // Fail closed: never fall back to raw line-level merge on unparseable XML.
+        return TextMergeResult::Conflict;
+    };
+
+    let merged_prefix = match merge_xml_prefix_3way(&bp, &lp, &rp, remote_wins) {
+        TextMergeResult::Merged(p) => p,
+        TextMergeResult::Conflict => return TextMergeResult::Conflict,
+    };
+    let merged_suffix = match merge_xml_suffix_3way(&bs, &ls, &rs) {
+        TextMergeResult::Merged(s) => s,
+        TextMergeResult::Conflict => return TextMergeResult::Conflict,
+    };
+    let Some(merged_blocks) = merge_units_3way(&bb, &lb, &rb) else {
+        return TextMergeResult::Conflict;
+    };
+    let merged = format!("{merged_prefix}{}{merged_suffix}", merged_blocks.concat());
+    if validate_ulysses_content_xml(merged.as_bytes()).is_err() {
         return TextMergeResult::Conflict;
     }
-    merge_text_3way(base, local, remote)
+    TextMergeResult::Merged(merged)
 }
 
 /// True 3-way merge of an ordered list of unique IDs (e.g. `childOrder`):
@@ -672,19 +1170,67 @@ fn as_clusters(v: &PlistValue) -> Option<Vec<Vec<String>>> {
     }
 }
 
-/// True 3-way merge for `Info.ulgroup` XML plist:
-/// subtracts deleted keys, deleted `childOrder` IDs, and deleted `sheetClusters` IDs.
-/// `remote_wins` breaks ties when both sides modified the same scalar key differently.
-pub fn merge_info_plist_3way(
-    base_xml: &str,
-    local_xml: &str,
-    remote_xml: &str,
-    remote_wins: bool,
-) -> Option<String> {
-    let base = parse_xml_plist(base_xml)?;
-    let local = parse_xml_plist(local_xml)?;
-    let remote = parse_xml_plist(remote_xml)?;
+fn plist_crate_value_to_local(val: plist::Value) -> PlistValue {
+    match val {
+        plist::Value::String(s) => PlistValue::String(s),
+        plist::Value::Integer(i) => {
+            if let Some(v) = i.as_signed() {
+                PlistValue::Integer(v.to_string())
+            } else if let Some(v) = i.as_unsigned() {
+                PlistValue::Integer(v.to_string())
+            } else {
+                PlistValue::Integer("0".into())
+            }
+        }
+        plist::Value::Real(r) => PlistValue::Real(r.to_string()),
+        plist::Value::Date(d) => PlistValue::Date(d.to_xml_format()),
+        plist::Value::Data(bytes) => PlistValue::Data(BASE64.encode(bytes)),
+        plist::Value::Boolean(b) => PlistValue::Bool(b),
+        plist::Value::Array(items) => {
+            PlistValue::Array(items.into_iter().map(plist_crate_value_to_local).collect())
+        }
+        plist::Value::Dictionary(dict) => PlistValue::Dict(
+            dict.into_iter()
+                .map(|(k, v)| (k, plist_crate_value_to_local(v)))
+                .collect(),
+        ),
+        plist::Value::Uid(u) => PlistValue::Integer(u.get().to_string()),
+        _ => PlistValue::String(String::new()),
+    }
+}
 
+/// Parse an Apple plist dictionary from either binary (`bplist00`) or XML bytes.
+/// Preserves exact text formatting for XML plists via `parse_xml_plist` first.
+pub fn parse_plist_bytes(bytes: &[u8]) -> Option<BTreeMap<String, PlistValue>> {
+    if bytes.starts_with(b"bplist") {
+        let val = plist::Value::from_reader(Cursor::new(bytes)).ok()?;
+        return match plist_crate_value_to_local(val) {
+            PlistValue::Dict(map) => Some(map),
+            _ => None,
+        };
+    }
+    if let Ok(xml) = std::str::from_utf8(bytes) {
+        if let Some(map) = parse_xml_plist(xml) {
+            return Some(map);
+        }
+    }
+    let val = plist::Value::from_reader_xml(Cursor::new(bytes)).ok()?;
+    match plist_crate_value_to_local(val) {
+        PlistValue::Dict(map) => Some(map),
+        _ => None,
+    }
+}
+
+/// Recursive 3-way merge for plist dictionaries:
+/// nested dicts (e.g. `resolutionData`, `versioning`) merge per key;
+/// `childOrder` and `sheetClusters` subtract relative-to-base deletions.
+pub fn merge_plist_dicts_3way(
+    base: &BTreeMap<String, PlistValue>,
+    local: &BTreeMap<String, PlistValue>,
+    remote: &BTreeMap<String, PlistValue>,
+    remote_wins: bool,
+    is_root: bool,
+) -> BTreeMap<String, PlistValue> {
     let mut all_keys: BTreeSet<String> = BTreeSet::new();
     all_keys.extend(base.keys().cloned());
     all_keys.extend(local.keys().cloned());
@@ -737,7 +1283,19 @@ pub fn merge_info_plist_3way(
                     continue;
                 }
 
-                if key == "childOrder" {
+                // Recursive per-key merge for nested dictionaries (e.g. resolutionData / versioning).
+                if let (PlistValue::Dict(ld), PlistValue::Dict(rd)) = (lv, rv) {
+                    let empty_dict = BTreeMap::new();
+                    let bd = match b_opt {
+                        Some(PlistValue::Dict(d)) => d,
+                        _ => &empty_dict,
+                    };
+                    let sub = merge_plist_dicts_3way(bd, ld, rd, remote_wins, false);
+                    merged.insert(key, PlistValue::Dict(sub));
+                    continue;
+                }
+
+                if is_root && key == "childOrder" {
                     let bv = b_opt.and_then(as_string_vec).unwrap_or_default();
                     if let (Some(l_ord), Some(r_ord)) = (as_string_vec(lv), as_string_vec(rv)) {
                         let m = merge_order_3way(&bv, &l_ord, &r_ord);
@@ -747,7 +1305,7 @@ pub fn merge_info_plist_3way(
                         );
                         continue;
                     }
-                } else if key == "sheetClusters" {
+                } else if is_root && key == "sheetClusters" {
                     let bv = b_opt.and_then(as_clusters).unwrap_or_default();
                     if let (Some(l_cl), Some(r_cl)) = (as_clusters(lv), as_clusters(rv)) {
                         let m = merge_clusters_3way(&bv, &l_cl, &r_cl);
@@ -776,5 +1334,57 @@ pub fn merge_info_plist_3way(
         }
     }
 
+    merged
+}
+
+/// True 3-way merge for `Info.ulgroup` XML plist:
+/// subtracts deleted keys, deleted `childOrder` IDs, and deleted `sheetClusters` IDs.
+/// `remote_wins` breaks ties when both sides modified the same scalar key differently.
+pub fn merge_info_plist_3way(
+    base_xml: &str,
+    local_xml: &str,
+    remote_xml: &str,
+    remote_wins: bool,
+) -> Option<String> {
+    let base = parse_xml_plist(base_xml)?;
+    let local = parse_xml_plist(local_xml)?;
+    let remote = parse_xml_plist(remote_xml)?;
+    let merged = merge_plist_dicts_3way(&base, &local, &remote, remote_wins, true);
     Some(serialize_xml_plist(&merged))
+}
+
+/// 3-way merge for binary or XML Apple plist bytes, outputting clean XML plist bytes.
+pub fn merge_plist_bytes_3way(
+    base: &[u8],
+    local: &[u8],
+    remote: &[u8],
+    remote_wins: bool,
+) -> Option<Vec<u8>> {
+    let b = parse_plist_bytes(base)?;
+    let l = parse_plist_bytes(local)?;
+    let r = parse_plist_bytes(remote)?;
+    let merged = merge_plist_dicts_3way(&b, &l, &r, remote_wins, true);
+    Some(serialize_xml_plist(&merged).into_bytes())
+}
+
+/// Insert `child_name` into `sheetClusters` of either a binary or XML `Info.ulgroup` plist.
+pub fn plist_insert_sheet_cluster(bytes: &[u8], child_name: &str) -> Option<Vec<u8>> {
+    let mut dict = parse_plist_bytes(bytes)?;
+    let entry = dict
+        .entry("sheetClusters".to_string())
+        .or_insert_with(|| PlistValue::Array(Vec::new()));
+    if let PlistValue::Array(clusters) = entry {
+        let exists = clusters.iter().any(|c| match c {
+            PlistValue::Array(items) => items
+                .iter()
+                .any(|i| matches!(i, PlistValue::String(s) if s == child_name)),
+            _ => false,
+        });
+        if !exists {
+            clusters.push(PlistValue::Array(vec![PlistValue::String(
+                child_name.to_string(),
+            )]));
+        }
+    }
+    Some(serialize_xml_plist(&dict).into_bytes())
 }

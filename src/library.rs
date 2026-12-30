@@ -1,15 +1,16 @@
 use crate::error::{Result, SyncError};
 use crate::merge::{
-    merge_info_plist_3way, merge_text_3way, merge_ulysses_content_xml_3way, parse_xml_plist,
-    serialize_xml_plist, PlistValue, TextMergeResult,
+    find_sheet_open_tag, inject_ulysses_conflict_keyword, merge_plist_bytes_3way,
+    merge_text_3way, merge_ulysses_content_xml_3way_with_winner, parse_plist_bytes,
+    plist_insert_sheet_cluster, validate_ulysses_content_xml, TextMergeResult,
 };
 use crate::protocol::{compute_tree_hash, sha256_hex, DocKind, DocSnapshot, FileEntry};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
-use std::io::Write;
 use std::time::{SystemTime, UNIX_EPOCH};
 use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
@@ -40,6 +41,8 @@ pub struct ScanCache {
     pub cache_hits: u64,
     #[serde(skip)]
     pub files_read: u64,
+    #[serde(skip)]
+    seen_keys: HashSet<String>,
 }
 
 impl ScanCache {
@@ -47,13 +50,12 @@ impl ScanCache {
         if !path.exists() {
             return Self::default();
         }
-        match fs::read_to_string(path).and_then(|s| {
-            serde_json::from_str::<ScanCache>(&s)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
-        }) {
-            Ok(c) => c,
-            Err(_) => Self::default(),
-        }
+        fs::read_to_string(path)
+            .and_then(|s| {
+                serde_json::from_str::<ScanCache>(&s)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+            })
+            .unwrap_or_default()
     }
 
     pub fn save(&mut self, path: &Path) -> Result<()> {
@@ -66,7 +68,10 @@ impl ScanCache {
             .unwrap_or(0);
         let tmp = path.with_extension(format!("json.{}.tmp", Uuid::new_v4()));
         let bytes = serde_json::to_vec(self)?;
-        fs::write(&tmp, bytes)?;
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+        drop(f);
         fs::rename(&tmp, path)?;
         Ok(())
     }
@@ -76,12 +81,30 @@ impl ScanCache {
         self.files_read = 0;
     }
 
+    pub fn begin_scan(&mut self) {
+        self.seen_keys.clear();
+    }
+
+    pub fn prune_unseen(&mut self, seen: &HashSet<String>) {
+        self.entries.retain(|k, _| seen.contains(k));
+    }
+
+    pub fn finish_scan(&mut self, clean: bool) {
+        if clean {
+            let seen = std::mem::take(&mut self.seen_keys);
+            self.prune_unseen(&seen);
+        } else {
+            self.seen_keys.clear();
+        }
+    }
+
     pub fn hash_file(
         &mut self,
         abs_path: &Path,
         cache_key: &str,
         compute_ulysses_semantic: bool,
     ) -> Result<(String, u64, Option<String>)> {
+        self.seen_keys.insert(cache_key.to_string());
         let meta = fs::metadata(abs_path)?;
         let size = meta.len();
         let (mtime_secs, mtime_nanos) = meta
@@ -188,7 +211,7 @@ pub fn normalize_rel_path(p: &str) -> String {
     trimmed.nfc().collect()
 }
 
-/// Returns true for OS/editor junk dotfiles that must be ignored.
+/// Returns true for OS/editor junk dotfiles and sync binding markers that must be ignored.
 pub fn is_ignored_name(name: &str) -> bool {
     name == ".DS_Store"
         || name.starts_with("._")
@@ -196,6 +219,12 @@ pub fn is_ignored_name(name: &str) -> bool {
         || name == ".Trashes"
         || name == ".fseventsd"
         || name == ".git"
+        || name == ".v5-binding"
+        || name == ".v5-project"
+        || name == ".v6-binding"
+        || name == ".v6-project"
+        || name == ".jgy-binding"
+        || name == "Icon\r"
         || name.starts_with(".jgy-")
         || name.starts_with(".sync-")
 }
@@ -240,18 +269,16 @@ pub fn safe_join(root: &Path, rel_path: &str) -> Result<PathBuf> {
 }
 
 /// Strip attributes on the root `<sheet ...>` tag in Ulysses `Content.xml`
-/// so metadata churn (version, lastModified, etc.) does not change semantic_fp.
+/// so metadata churn (version, app_version, lastModified, etc.) does not change semantic_fp.
+/// Respects quoted attribute values and preserves self-closing `<sheet .../>` as `<sheet/>`.
 pub fn strip_ulysses_root_sheet_attrs(bytes: &[u8]) -> String {
     let text = String::from_utf8_lossy(bytes);
-    if let Some(start) = text.find("<sheet") {
-        if let Some(rel_end) = text[start..].find('>') {
-            let end = start + rel_end + 1;
-            let mut out = String::with_capacity(text.len());
-            out.push_str(&text[..start]);
-            out.push_str("<sheet>");
-            out.push_str(&text[end..]);
-            return out;
-        }
+    if let Some((start, end, self_closing)) = find_sheet_open_tag(&text) {
+        let mut out = String::with_capacity(text.len());
+        out.push_str(&text[..start]);
+        out.push_str(if self_closing { "<sheet/>" } else { "<sheet>" });
+        out.push_str(&text[end..]);
+        return out;
     }
     text.into_owned()
 }
@@ -309,6 +336,65 @@ pub trait LibraryAdapter: Send + Sync {
     fn register_doc_path(&self, _doc_id: &str, _rel_path: &str) -> Result<()> {
         Ok(())
     }
+
+    /// Transform conflict-copy files before writing (e.g. inject a conflict keyword tag in Ulysses sheets).
+    fn prepare_conflict_copy_files(
+        &self,
+        _kind: DocKind,
+        files: &BTreeMap<String, Vec<u8>>,
+        _source_label: &str,
+    ) -> BTreeMap<String, Vec<u8>> {
+        files.clone()
+    }
+
+    /// Validate a materialized snapshot's files before writing them to the local library.
+    fn validate_snapshot_files(
+        &self,
+        _snapshot: &DocSnapshot,
+        _files: &BTreeMap<String, Vec<u8>>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    /// Returns false for container/metadata entries (e.g. `Info.ulgroup`, `Info.ultrash`) that
+    /// must never produce duplicate conflict-copy packages.
+    fn allows_conflict_copy(&self, kind: DocKind) -> bool {
+        !matches!(kind, DocKind::Group | DocKind::Folder)
+    }
+}
+
+/// Apply `snapshot` at `snapshot.rel_path` while moving away from `from_rel`.
+/// Safe for APFS case-insensitive case-only renames and same-inode moves:
+/// never deletes the newly written target!
+pub fn apply_snapshot_moving_from(
+    adapter: &dyn LibraryAdapter,
+    root: &Path,
+    staging_root: &Path,
+    from_rel: &str,
+    snapshot: &DocSnapshot,
+    files: &BTreeMap<String, Vec<u8>>,
+) -> Result<()> {
+    if from_rel == snapshot.rel_path {
+        return adapter.apply_snapshot(root, staging_root, snapshot, files);
+    }
+    let src = safe_join(root, from_rel)?;
+    let dst = safe_join(root, &snapshot.rel_path)?;
+    let case_only = from_rel.to_lowercase() == snapshot.rel_path.to_lowercase();
+    if src.exists() && (case_only || same_filesystem_entry(&src, &dst)) {
+        let guard = StagingGuard::new(staging_root)?;
+        let backup = guard.dir.join("move-old");
+        fs::rename(&src, &backup)?;
+        if let Err(e) = adapter.apply_snapshot(root, staging_root, snapshot, files) {
+            if !src.exists() && backup.exists() {
+                let _ = fs::rename(&backup, &src);
+            }
+            return Err(e);
+        }
+        return Ok(());
+    }
+    adapter.apply_snapshot(root, staging_root, snapshot, files)?;
+    adapter.delete_local(root, from_rel)?;
+    Ok(())
 }
 
 /// Shared helper: move a file or directory into `quarantine_dir`.
@@ -410,7 +496,7 @@ pub fn recover_stranded_swaps(library_root: &Path, staging_root: &Path) -> Resul
     Ok(recovered)
 }
 
-fn same_filesystem_entry(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_filesystem_entry(a: &Path, b: &Path) -> bool {
     #[cfg(unix)]
     {
         if let (Ok(ma), Ok(mb)) = (fs::symlink_metadata(a), fs::symlink_metadata(b)) {
@@ -455,12 +541,210 @@ fn safe_move_path(root: &Path, from_rel: &str, to_rel: &str) -> Result<()> {
     Ok(())
 }
 
+/// Configuration for `UlyssesBundleAdapter`.
+#[derive(Debug, Clone)]
+pub struct UlyssesAdapterConfig {
+    /// Opt-in 32-char lowercase hex project IDs under `Projects/<pid>-ulproject`.
+    /// Empty by default: NO project directory is ever scanned, read, or written unless explicitly listed.
+    pub authorized_projects: BTreeSet<String>,
+    /// When true, enforce exact canonical Ulysses container shapes (`Unfiled-ulgroup`, `Groups-ulgroup`,
+    /// `Trash-ultrash`, authorized `Projects/<pid>-ulproject/{Main,Imported,Templates,Extras}-ulgroup|Trash-ultrash`).
+    /// Defaults to false so tests and generic `.ulysses` folder layouts continue to work seamlessly.
+    pub strict_layout: bool,
+    /// When true (default), validate `Content.xml`, `Metadata.plist`, and referenced `Media/` files.
+    pub validate_sheets: bool,
+    /// Maximum total bytes allowed inside a single `.ulysses` sheet package (default 128 MiB).
+    pub max_sheet_bytes: usize,
+    /// Maximum file count allowed inside a single `.ulysses` sheet package (default 1024).
+    pub max_sheet_files: usize,
+    /// Optional human-readable device label used when tagging conflict copies.
+    pub device_label: String,
+}
+
+impl Default for UlyssesAdapterConfig {
+    fn default() -> Self {
+        Self {
+            authorized_projects: BTreeSet::new(),
+            strict_layout: false,
+            validate_sheets: true,
+            max_sheet_bytes: 128 * 1024 * 1024,
+            max_sheet_files: 1024,
+            device_label: String::new(),
+        }
+    }
+}
+
+pub fn is_hex32(s: &str) -> bool {
+    s.len() == 32 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn is_ulgroup_dir_name(s: &str) -> bool {
+    s.strip_suffix("-ulgroup").map(is_hex32).unwrap_or(false)
+}
+
+fn is_ulproject_dir_name(s: &str) -> bool {
+    s.strip_suffix("-ulproject").map(is_hex32).unwrap_or(false)
+}
+
+/// Canonical Ulysses layout validator (used when `strict_layout == true`).
+pub fn is_valid_ulysses_rel_path(
+    rel_path: &str,
+    is_sheet: bool,
+    meta_name: Option<&str>,
+    authorized_projects: &BTreeSet<String>,
+) -> bool {
+    let norm = normalize_rel_path(rel_path);
+    let parts: Vec<&str> = norm.split('/').collect();
+    if parts.len() < 2 {
+        return false;
+    }
+    let last = parts[parts.len() - 1];
+    let containers = &parts[..parts.len() - 1];
+
+    let group_chain = |start: usize, allow_fixed_project_groups: bool| -> bool {
+        let mut idx = start;
+        if allow_fixed_project_groups {
+            if idx >= containers.len() {
+                return false;
+            }
+            if !matches!(
+                containers[idx],
+                "Main-ulgroup"
+                    | "Imported-ulgroup"
+                    | "Templates-ulgroup"
+                    | "Extras-ulgroup"
+                    | "Trash-ultrash"
+            ) {
+                return false;
+            }
+            idx += 1;
+        }
+        containers[idx..].iter().all(|s| is_ulgroup_dir_name(s))
+    };
+
+    let mut is_trash_root = false;
+    let containers_ok = match containers[0] {
+        "Unfiled-ulgroup" => containers.len() == 1,
+        "Groups-ulgroup" => {
+            (containers.len() == 1 && meta_name == Some("Info.ulgroup"))
+                || (containers.len() >= 2 && group_chain(1, false))
+        }
+        "Trash-ultrash" => {
+            is_trash_root = containers.len() == 1;
+            containers.len() == 1 || group_chain(1, false)
+        }
+        "Projects" => {
+            if containers.len() < 2 || !is_ulproject_dir_name(containers[1]) {
+                return false;
+            }
+            let pid = &containers[1][..32];
+            if !authorized_projects.contains(pid) {
+                return false;
+            }
+            if containers.len() == 2 {
+                meta_name == Some("Info.ulgroup") && !is_sheet
+            } else {
+                is_trash_root = containers.len() == 3 && containers[2] == "Trash-ultrash";
+                group_chain(2, true)
+            }
+        }
+        _ => false,
+    };
+
+    if !containers_ok {
+        return false;
+    }
+    if is_sheet {
+        last.strip_suffix(".ulysses").map(is_hex32).unwrap_or(false)
+    } else if let Some(mn) = meta_name {
+        if mn == "Info.ultrash" {
+            is_trash_root
+        } else if mn == "Info.ulgroup" {
+            !is_trash_root
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+}
+
 #[derive(Debug, Default)]
-pub struct UlyssesBundleAdapter;
+pub struct UlyssesBundleAdapter {
+    config: UlyssesAdapterConfig,
+}
 
 impl UlyssesBundleAdapter {
     pub fn new() -> Self {
-        Self
+        Self::with_config(UlyssesAdapterConfig::default())
+    }
+
+    pub fn with_config(config: UlyssesAdapterConfig) -> Self {
+        Self { config }
+    }
+
+    pub fn config(&self) -> &UlyssesAdapterConfig {
+        &self.config
+    }
+
+    /// Validate a sheet package file map (Content.xml XML integrity, Metadata.plist format,
+    /// referenced Media/<prefix>.<id>.<ext> resolution & non-empty bytes, size/count budgets).
+    /// Unreferenced extra files in `Media/` are permitted.
+    pub fn validate_sheet_files(&self, files: &BTreeMap<String, Vec<u8>>) -> Result<Vec<String>> {
+        if files.len() > self.config.max_sheet_files {
+            return Err(SyncError::Integrity(format!(
+                "sheet exceeds max file count ({} > {})",
+                files.len(),
+                self.config.max_sheet_files
+            )));
+        }
+        let total_bytes: u64 = files.values().map(|v| v.len() as u64).sum();
+        if total_bytes > self.config.max_sheet_bytes as u64 {
+            return Err(SyncError::Integrity(format!(
+                "sheet exceeds max size ({total_bytes} > {})",
+                self.config.max_sheet_bytes
+            )));
+        }
+        let content = files
+            .get("Content.xml")
+            .ok_or_else(|| SyncError::Integrity("sheet missing Content.xml".into()))?;
+        let media_refs = validate_ulysses_content_xml(content).map_err(SyncError::Integrity)?;
+        if let Some(meta_bytes) = files.get("Metadata.plist") {
+            if parse_plist_bytes(meta_bytes).is_none() {
+                return Err(SyncError::Integrity("sheet Metadata.plist is invalid".into()));
+            }
+        }
+        for ref_id in &media_refs {
+            let matches: Vec<&String> = files
+                .keys()
+                .filter(|key| {
+                    let Some(name) = key.strip_prefix("Media/") else {
+                        return false;
+                    };
+                    if name.contains('/') {
+                        return false;
+                    }
+                    let parts: Vec<&str> = name.split('.').collect();
+                    parts.len() >= 3
+                        && !parts[0].is_empty()
+                        && !parts[parts.len() - 1].is_empty()
+                        && parts[parts.len() - 2] == ref_id
+                })
+                .collect();
+            if matches.len() != 1 {
+                return Err(SyncError::Integrity(format!(
+                    "sheet media reference {ref_id:?} matched {} files (expected 1)",
+                    matches.len()
+                )));
+            }
+            if files.get(matches[0]).map(|b| b.is_empty()).unwrap_or(true) {
+                return Err(SyncError::Integrity(format!(
+                    "sheet media file {:?} is empty",
+                    matches[0]
+                )));
+            }
+        }
+        Ok(media_refs)
     }
 
     fn scan_ulysses_package(
@@ -499,6 +783,16 @@ impl UlyssesBundleAdapter {
 
         if files.is_empty() {
             return Ok(None);
+        }
+
+        if self.config.validate_sheets {
+            let mut file_map = BTreeMap::new();
+            for fe in &files {
+                let abs = safe_join(pkg_abs, &fe.rel_path)?;
+                let bytes = fs::read(&abs)?;
+                file_map.insert(fe.rel_path.clone(), bytes);
+            }
+            self.validate_sheet_files(&file_map)?;
         }
 
         files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
@@ -602,12 +896,7 @@ impl UlyssesBundleAdapter {
         &self,
         root: &Path,
         cur_dir: &Path,
-        cache: &mut ScanCache,
-        docs: &mut BTreeMap<String, DocSnapshot>,
-        blob_index: &mut HashMap<String, PathBuf>,
-        invalid_paths: &mut Vec<String>,
-        duplicate_ids: &mut BTreeMap<String, Vec<String>>,
-        seen_norm_paths: &mut HashMap<String, String>,
+        state: &mut WalkState<'_>,
     ) -> Result<()> {
         let mut entries: Vec<_> = fs::read_dir(cur_dir)?.collect::<std::io::Result<Vec<_>>>()?;
         entries.sort_by_key(|e| e.file_name());
@@ -625,35 +914,62 @@ impl UlyssesBundleAdapter {
                 .to_string_lossy()
                 .into_owned();
             let rel_norm = normalize_rel_path(&rel_raw);
-            if let Some(prev_raw) = seen_norm_paths.insert(rel_norm.clone(), rel_raw.clone()) {
+            if let Some(prev_raw) = state.seen_norm_paths.insert(rel_norm.clone(), rel_raw.clone()) {
                 if prev_raw != rel_raw {
-                    invalid_paths.push(rel_norm);
+                    state.invalid_paths.push(rel_norm);
                     continue;
                 }
             }
 
             if meta.file_type().is_symlink() {
-                invalid_paths.push(rel_norm);
+                state.invalid_paths.push(rel_norm);
                 continue;
             }
 
             if meta.is_dir() && name.ends_with(".ulysses") {
-                match self.scan_ulysses_package(root, &abs, &rel_norm, cache, blob_index) {
+                if self.config.strict_layout
+                    && !is_valid_ulysses_rel_path(
+                        &rel_norm,
+                        true,
+                        None,
+                        &self.config.authorized_projects,
+                    )
+                {
+                    state.invalid_paths.push(rel_norm);
+                    continue;
+                }
+                match self.scan_ulysses_package(root, &abs, &rel_norm, state.cache, state.blob_index) {
                     Ok(Some(snap)) => {
-                        record_doc(docs, duplicate_ids, snap);
+                        record_doc(state.docs, state.duplicate_ids, snap);
                     }
                     Ok(None) | Err(_) => {
-                        invalid_paths.push(rel_norm);
+                        state.invalid_paths.push(rel_norm);
                     }
                 }
-            } else if meta.is_file() && name == "Info.ulgroup" {
-                let (sha, size, _) = cache.hash_file(&abs, &rel_norm, false)?;
-                blob_index.entry(sha.clone()).or_insert_with(|| abs.clone());
+            } else if meta.is_file() && (name == "Info.ulgroup" || name == "Info.ultrash") {
+                if self.config.strict_layout
+                    && !is_valid_ulysses_rel_path(
+                        &rel_norm,
+                        false,
+                        Some(&name),
+                        &self.config.authorized_projects,
+                    )
+                {
+                    state.invalid_paths.push(rel_norm);
+                    continue;
+                }
+                let (sha, size, _) = state.cache.hash_file(&abs, &rel_norm, false)?;
+                state.blob_index.entry(sha.clone()).or_insert_with(|| abs.clone());
                 let parent_key = rel_norm
                     .rsplit_once('/')
                     .map(|(p, _)| p)
                     .unwrap_or("");
-                let doc_id = format!("group:{}", sha256_hex(parent_key.as_bytes())[..16].to_string());
+                let prefix = if name == "Info.ultrash" {
+                    "trash"
+                } else {
+                    "group"
+                };
+                let doc_id = format!("{prefix}:{}", &sha256_hex(parent_key.as_bytes())[..16]);
                 let fe = FileEntry {
                     rel_path: String::new(),
                     sha256: sha.clone(),
@@ -670,22 +986,34 @@ impl UlyssesBundleAdapter {
                     content_hash: tree_hash.clone(),
                     semantic_fp: sha,
                 };
-                record_doc(docs, duplicate_ids, snap);
+                record_doc(state.docs, state.duplicate_ids, snap);
             } else if meta.is_dir() {
-                self.walk_library(
-                    root,
-                    &abs,
-                    cache,
-                    docs,
-                    blob_index,
-                    invalid_paths,
-                    duplicate_ids,
-                    seen_norm_paths,
-                )?;
+                // Opt-in project isolation: NEVER touch or read Projects/<pid>-ulproject unless
+                // <pid> is explicitly authorized.
+                if let Some(rest) = rel_norm.strip_prefix("Projects/") {
+                    if !rest.contains('/') {
+                        let Some(pid) = rest.strip_suffix("-ulproject") else {
+                            continue;
+                        };
+                        if !is_hex32(pid) || !self.config.authorized_projects.contains(pid) {
+                            continue;
+                        }
+                    }
+                }
+                self.walk_library(root, &abs, state)?;
             }
         }
         Ok(())
     }
+}
+
+struct WalkState<'a> {
+    cache: &'a mut ScanCache,
+    docs: &'a mut BTreeMap<String, DocSnapshot>,
+    blob_index: &'a mut HashMap<String, PathBuf>,
+    invalid_paths: &'a mut Vec<String>,
+    duplicate_ids: &'a mut BTreeMap<String, Vec<String>>,
+    seen_norm_paths: &'a mut HashMap<String, String>,
 }
 
 fn record_doc(
@@ -727,22 +1055,24 @@ impl LibraryAdapter for UlyssesBundleAdapter {
         }
 
         let mut seen_norm_paths = HashMap::new();
-        let res = self.walk_library(
-            root,
-            root,
+        cache.begin_scan();
+        let mut state = WalkState {
             cache,
-            &mut docs,
-            &mut local_blob_index,
-            &mut invalid_paths,
-            &mut duplicate_ids,
-            &mut seen_norm_paths,
-        );
+            docs: &mut docs,
+            blob_index: &mut local_blob_index,
+            invalid_paths: &mut invalid_paths,
+            duplicate_ids: &mut duplicate_ids,
+            seen_norm_paths: &mut seen_norm_paths,
+        };
+        let res = self.walk_library(root, root, &mut state);
+        let clean = res.is_ok();
+        cache.finish_scan(clean);
         Ok(ScanResult {
             docs,
             local_blob_index,
             invalid_paths,
             duplicate_ids,
-            clean: res.is_ok(),
+            clean,
         })
     }
 
@@ -887,25 +1217,13 @@ impl LibraryAdapter for UlyssesBundleAdapter {
             return Ok(());
         }
         let child_name = child_rel.rsplit('/').next().unwrap_or(child_rel).to_string();
-        let raw = fs::read_to_string(&info_path)?;
-        if let Some(mut dict) = parse_xml_plist(&raw) {
-            let entry = dict
-                .entry("sheetClusters".to_string())
-                .or_insert_with(|| PlistValue::Array(Vec::new()));
-            if let PlistValue::Array(clusters) = entry {
-                let exists = clusters.iter().any(|c| match c {
-                    PlistValue::Array(items) => items
-                        .iter()
-                        .any(|i| matches!(i, PlistValue::String(s) if s == &child_name)),
-                    _ => false,
-                });
-                if !exists {
-                    clusters.push(PlistValue::Array(vec![PlistValue::String(child_name)]));
-                }
-            }
-            let updated = serialize_xml_plist(&dict);
-            let tmp = info_path.with_extension("ulgroup.tmp");
-            fs::write(&tmp, updated)?;
+        let raw = fs::read(&info_path)?;
+        if let Some(updated) = plist_insert_sheet_cluster(&raw, &child_name) {
+            let tmp = info_path.with_extension(format!("ulgroup.{}.tmp", Uuid::new_v4()));
+            let mut f = fs::File::create(&tmp)?;
+            f.write_all(&updated)?;
+            f.sync_all()?;
+            drop(f);
             fs::rename(&tmp, &info_path)?;
         }
         Ok(())
@@ -920,13 +1238,13 @@ impl LibraryAdapter for UlyssesBundleAdapter {
         remote_wins: bool,
     ) -> DocMergeOutcome {
         if kind == DocKind::Group {
-            let b = base.get("").and_then(|v| std::str::from_utf8(v).ok());
-            let l = local.get("").and_then(|v| std::str::from_utf8(v).ok());
-            let r = remote.get("").and_then(|v| std::str::from_utf8(v).ok());
+            let b = base.get("").map(|v| v.as_slice());
+            let l = local.get("").map(|v| v.as_slice());
+            let r = remote.get("").map(|v| v.as_slice());
             if let (Some(bx), Some(lx), Some(rx)) = (b, l, r) {
-                if let Some(merged_xml) = merge_info_plist_3way(bx, lx, rx, remote_wins) {
+                if let Some(merged_bytes) = merge_plist_bytes_3way(bx, lx, rx, remote_wins) {
                     let mut out = BTreeMap::new();
-                    out.insert(String::new(), merged_xml.into_bytes());
+                    out.insert(String::new(), merged_bytes);
                     return DocMergeOutcome::Merged(out);
                 }
             }
@@ -976,7 +1294,7 @@ impl LibraryAdapter for UlyssesBundleAdapter {
                         std::str::from_utf8(lb),
                         std::str::from_utf8(rb),
                     ) {
-                        match merge_ulysses_content_xml_3way(bs, ls, rs) {
+                        match merge_ulysses_content_xml_3way_with_winner(bs, ls, rs, remote_wins) {
                             TextMergeResult::Merged(text) => {
                                 merged.insert(p.clone(), text.into_bytes());
                                 continue;
@@ -1004,7 +1322,67 @@ impl LibraryAdapter for UlyssesBundleAdapter {
                 return DocMergeOutcome::Conflict;
             }
         }
+        if self.config.validate_sheets && self.validate_sheet_files(&merged).is_err() {
+            return DocMergeOutcome::Conflict;
+        }
         DocMergeOutcome::Merged(merged)
+    }
+
+    fn prepare_conflict_copy_files(
+        &self,
+        kind: DocKind,
+        files: &BTreeMap<String, Vec<u8>>,
+        source_label: &str,
+    ) -> BTreeMap<String, Vec<u8>> {
+        let mut out = files.clone();
+        if kind != DocKind::Sheet {
+            return out;
+        }
+        let label = source_label.trim();
+        let keyword = if label.is_empty() {
+            "冲突副本".to_string()
+        } else {
+            format!("冲突副本 · {label}")
+        };
+        if let Some(content) = out.get("Content.xml") {
+            if let Some(tagged) = inject_ulysses_conflict_keyword(content, &keyword) {
+                out.insert("Content.xml".to_string(), tagged);
+            }
+        }
+        out
+    }
+
+    fn validate_snapshot_files(
+        &self,
+        snapshot: &DocSnapshot,
+        files: &BTreeMap<String, Vec<u8>>,
+    ) -> Result<()> {
+        if !self.config.validate_sheets {
+            return Ok(());
+        }
+        match snapshot.kind {
+            DocKind::Sheet => {
+                let _ = self.validate_sheet_files(files)?;
+            }
+            DocKind::Group => {
+                let bytes = files
+                    .get("")
+                    .or_else(|| files.values().next())
+                    .ok_or_else(|| SyncError::Integrity("empty group plist snapshot".into()))?;
+                if parse_plist_bytes(bytes).is_none() {
+                    return Err(SyncError::Integrity(format!(
+                        "invalid remote group plist at {}",
+                        snapshot.rel_path
+                    )));
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn allows_conflict_copy(&self, kind: DocKind) -> bool {
+        !matches!(kind, DocKind::Group | DocKind::Folder)
     }
 }
 
@@ -1064,12 +1442,7 @@ impl GenericFolderAdapter {
         &self,
         root: &Path,
         cur_dir: &Path,
-        cache: &mut ScanCache,
-        docs: &mut BTreeMap<String, DocSnapshot>,
-        blob_index: &mut HashMap<String, PathBuf>,
-        invalid_paths: &mut Vec<String>,
-        duplicate_ids: &mut BTreeMap<String, Vec<String>>,
-        seen_norm_paths: &mut HashMap<String, String>,
+        state: &mut WalkState<'_>,
     ) -> Result<()> {
         let mut entries: Vec<_> = fs::read_dir(cur_dir)?.collect::<std::io::Result<Vec<_>>>()?;
         entries.sort_by_key(|e| e.file_name());
@@ -1087,32 +1460,23 @@ impl GenericFolderAdapter {
                 .to_string_lossy()
                 .into_owned();
             let rel_norm = normalize_rel_path(&rel_raw);
-            if let Some(prev_raw) = seen_norm_paths.insert(rel_norm.clone(), rel_raw.clone()) {
+            if let Some(prev_raw) = state.seen_norm_paths.insert(rel_norm.clone(), rel_raw.clone()) {
                 if prev_raw != rel_raw {
-                    invalid_paths.push(rel_norm);
+                    state.invalid_paths.push(rel_norm);
                     continue;
                 }
             }
 
             if meta.file_type().is_symlink() {
-                invalid_paths.push(rel_norm);
+                state.invalid_paths.push(rel_norm);
                 continue;
             }
 
             if meta.is_dir() {
-                self.walk_generic(
-                    root,
-                    &abs,
-                    cache,
-                    docs,
-                    blob_index,
-                    invalid_paths,
-                    duplicate_ids,
-                    seen_norm_paths,
-                )?;
+                self.walk_generic(root, &abs, state)?;
             } else if meta.is_file() {
-                let (sha, size, _) = cache.hash_file(&abs, &rel_norm, false)?;
-                blob_index.entry(sha.clone()).or_insert_with(|| abs.clone());
+                let (sha, size, _) = state.cache.hash_file(&abs, &rel_norm, false)?;
+                state.blob_index.entry(sha.clone()).or_insert_with(|| abs.clone());
                 let doc_id = self.get_or_assign_id(&rel_norm)?;
                 let fe = FileEntry {
                     rel_path: String::new(),
@@ -1130,7 +1494,7 @@ impl GenericFolderAdapter {
                     content_hash: tree_hash,
                     semantic_fp: sha,
                 };
-                record_doc(docs, duplicate_ids, snap);
+                record_doc(state.docs, state.duplicate_ids, snap);
             }
         }
         Ok(())
@@ -1159,22 +1523,24 @@ impl LibraryAdapter for GenericFolderAdapter {
         }
 
         let mut seen_norm_paths = HashMap::new();
-        let res = self.walk_generic(
-            root,
-            root,
+        cache.begin_scan();
+        let mut state = WalkState {
             cache,
-            &mut docs,
-            &mut local_blob_index,
-            &mut invalid_paths,
-            &mut duplicate_ids,
-            &mut seen_norm_paths,
-        );
+            docs: &mut docs,
+            blob_index: &mut local_blob_index,
+            invalid_paths: &mut invalid_paths,
+            duplicate_ids: &mut duplicate_ids,
+            seen_norm_paths: &mut seen_norm_paths,
+        };
+        let res = self.walk_generic(root, root, &mut state);
+        let clean = res.is_ok();
+        cache.finish_scan(clean);
         Ok(ScanResult {
             docs,
             local_blob_index,
             invalid_paths,
             duplicate_ids,
-            clean: res.is_ok(),
+            clean,
         })
     }
 

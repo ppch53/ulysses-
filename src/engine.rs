@@ -1,7 +1,8 @@
 use crate::error::{Result, SyncError};
 use crate::hlc::{ClockSource, HlcClock, HlcTimestamp, SystemClock};
 use crate::library::{
-    normalize_rel_path, DocMergeOutcome, LibraryAdapter, ScanCache, ScanResult,
+    apply_snapshot_moving_from, normalize_rel_path, DocMergeOutcome, LibraryAdapter, ScanCache,
+    ScanResult,
 };
 use crate::protocol::{
     checkpoint_remote_path, commit_remote_path, compute_tree_hash,
@@ -10,18 +11,20 @@ use crate::protocol::{
     DocSnapshot, DocTip, FileEntry, Head, LibraryMeta, VersionInfo, VersionSnapshot,
     DEFAULT_INLINE_BLOB_THRESHOLD, PROTOCOL_VERSION,
 };
-use crate::webdav::{is_strong_etag, WebDavClient};
+use crate::webdav::{is_strong_etag, ConnectionCheck, QuotaSnapshot, WebDavClient};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use uuid::Uuid;
 
 /// Refresh events emitted to the host app / editor when sync mutates local files.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RefreshEvent {
     Created {
         doc_id: String,
@@ -73,6 +76,71 @@ pub struct NoopEditorBridge;
 
 impl EditorBridge for NoopEditorBridge {}
 
+/// Record describing a conflict copy materialized during `sync_once()`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ConflictCopyRecord {
+    pub original_doc_id: String,
+    pub original_path: String,
+    pub copy_doc_id: String,
+    pub copy_path: String,
+    pub source_label: String,
+}
+
+/// Summary returned by `SyncEngine::probe_remote_vault()`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VaultProbe {
+    pub root_exists: bool,
+    pub library_exists: bool,
+    pub library_id: Option<String>,
+    pub adapter: Option<String>,
+    pub protocol_version: Option<u32>,
+    pub peer_count: usize,
+    pub has_foreign_entries: bool,
+    pub foreign_entries: Vec<String>,
+}
+
+/// Read-only status snapshot for host UIs / diagnostics.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EngineStatus {
+    pub device_id: String,
+    pub library_id: Option<String>,
+    pub bound_base_url: Option<String>,
+    pub adapter: String,
+    pub local_seq: u64,
+    pub min_seq: u64,
+    pub checkpoint_seq: Option<u64>,
+    pub gc_epoch: u64,
+    pub tracked_docs: usize,
+    pub pending_editor_resolutions: usize,
+    pub unresolved_concurrent_tips: usize,
+    pub has_pending_journal: bool,
+    pub quota: QuotaSnapshot,
+}
+
+/// Configurable options for `SyncEngine::run_gc_with_options()`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GcOptions {
+    pub min_object_age_secs: u64,
+    /// Number of most-recent history entries per doc whose blobs are protected from remote GC.
+    /// Defaults to 0 (only live tips, base docs, and concurrent tips are protected).
+    pub keep_history_versions: usize,
+    /// When true, delete superseded `checkpoints/<device>/<seq>.json` with `seq < checkpoint_seq`.
+    pub prune_old_checkpoints: bool,
+    /// Optional cap (bytes) for local `state_dir/blobs/` cache (never deletes live blobs).
+    pub max_local_blob_cache_bytes: Option<u64>,
+}
+
+impl Default for GcOptions {
+    fn default() -> Self {
+        Self {
+            min_object_age_secs: 0,
+            keep_history_versions: 0,
+            prune_old_checkpoints: true,
+            max_local_blob_cache_bytes: None,
+        }
+    }
+}
+
 /// Engine configuration.
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
@@ -85,6 +153,13 @@ pub struct EngineConfig {
     /// If true, allow inferring `Delete` for non-Trash vanished files (useful for generic folders
     /// when users delete files directly; false by default so Ulysses only deletes on Trash-empty).
     pub allow_direct_delete: bool,
+    /// Human-readable device label used when tagging conflict copies.
+    pub device_name: String,
+    /// If true, refuse to auto-join an existing remote vault when this device has `local_seq == 0`
+    /// and local non-group documents already exist (forces explicit migration confirmation).
+    pub require_empty_local_on_join: bool,
+    /// Maximum history entries retained per document in `state.json` (default 200).
+    pub max_history_per_doc: usize,
 }
 
 impl EngineConfig {
@@ -95,6 +170,9 @@ impl EngineConfig {
             inline_blob_threshold: DEFAULT_INLINE_BLOB_THRESHOLD,
             verify_reused_blobs: false,
             allow_direct_delete: false,
+            device_name: String::new(),
+            require_empty_local_on_join: false,
+            max_history_per_doc: 200,
         }
     }
 }
@@ -107,19 +185,27 @@ pub struct SyncRoundReport {
     pub applied_remote_docs: usize,
     pub auto_merged_docs: usize,
     pub conflict_copies_created: usize,
+    #[serde(default)]
+    pub conflict_copies: Vec<ConflictCopyRecord>,
     pub deferred_by_editor: usize,
     pub self_healed_duplicates: usize,
     pub recovered_journal: bool,
     #[serde(default)]
+    pub remaining_concurrent_tips: usize,
+    #[serde(default)]
     pub post_applied_sig: String,
 }
 
-/// Summary of one `run_gc()` execution.
+/// Summary of one `run_gc()` / `run_gc_with_options()` execution.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GcReport {
     pub new_min_seq: u64,
     pub deleted_commits: usize,
+    #[serde(default)]
+    pub deleted_checkpoints: usize,
     pub deleted_objects: usize,
+    #[serde(default)]
+    pub pruned_local_cache_bytes: u64,
     pub skipped_recent_or_future_objects: usize,
     pub new_gc_epoch: u64,
 }
@@ -144,6 +230,8 @@ struct EngineState {
     version: u32,
     device_id: String,
     library_id: Option<String>,
+    #[serde(default)]
+    bound_base_url: Option<String>,
     local_seq: u64,
     min_seq: u64,
     checkpoint_seq: Option<u64>,
@@ -181,6 +269,7 @@ impl EngineState {
             last_hlc: HlcTimestamp::zero(device_id.clone()),
             device_id,
             library_id: None,
+            bound_base_url: None,
             local_seq: 0,
             min_seq: 0,
             checkpoint_seq: None,
@@ -197,6 +286,80 @@ impl EngineState {
             created_conflict_copies: BTreeSet::new(),
             history: BTreeMap::new(),
         }
+    }
+
+    fn prune_history(&mut self, max_per_doc: usize) {
+        if max_per_doc == 0 {
+            return;
+        }
+        let doc_ids: Vec<String> = self.history.keys().cloned().collect();
+        for doc_id in doc_ids {
+            let need_prune = self
+                .history
+                .get(&doc_id)
+                .map(|l| l.len() > max_per_doc)
+                .unwrap_or(false);
+            if !need_prune {
+                continue;
+            }
+            let mut keep: HashSet<String> = HashSet::new();
+            if let Some(b) = self.base_docs.get(&doc_id) {
+                keep.insert(b.commit_id.clone());
+                for p in &b.parents {
+                    keep.insert(p.clone());
+                }
+            }
+            if let Some(r) = self.remote_tips.get(&doc_id) {
+                keep.insert(r.commit_id.clone());
+                for p in &r.parents {
+                    keep.insert(p.clone());
+                }
+            }
+            if let Some(ctips) = self.concurrent_tips.get(&doc_id) {
+                for t in ctips {
+                    keep.insert(t.commit_id.clone());
+                    for p in &t.parents {
+                        keep.insert(p.clone());
+                    }
+                }
+            }
+            if let Some(list) = self.history.get_mut(&doc_id) {
+                let mut indices: Vec<usize> = (0..list.len()).collect();
+                indices.sort_by(|&a, &b| list[b].entry.hlc.cmp(&list[a].entry.hlc));
+                for &idx in indices.iter().take(max_per_doc) {
+                    keep.insert(list[idx].commit_id.clone());
+                }
+                // Preserve direct parents of kept tips so LCA lookup remains intact.
+                let extra_parents: Vec<String> = list
+                    .iter()
+                    .filter(|h| keep.contains(&h.commit_id))
+                    .flat_map(|h| h.entry.parents.iter().cloned())
+                    .collect();
+                for p in extra_parents {
+                    keep.insert(p);
+                }
+                list.retain(|h| keep.contains(&h.commit_id));
+            }
+        }
+    }
+
+    fn count_unresolved_concurrent_tips(&self) -> usize {
+        let mut count = 0usize;
+        for (doc_id, ctips) in &self.concurrent_tips {
+            let base = self.base_docs.get(doc_id);
+            for t in ctips {
+                let already_covered = base
+                    .map(|b| {
+                        t.commit_id == b.commit_id
+                            || self.is_ancestor(doc_id, &t.commit_id, &b.commit_id)
+                    })
+                    .unwrap_or(false);
+                if !already_covered {
+                    count += 1;
+                }
+            }
+        }
+        count
     }
 
     fn record_history(&mut self, commit_id: &str, device_id: &str, seq: u64, entry: &CommitEntry) {
@@ -430,6 +593,101 @@ impl SyncEngine {
         &self.client
     }
 
+    pub fn test_connection(&self) -> Result<ConnectionCheck> {
+        self.client.test_connection()
+    }
+
+    pub fn status(&self) -> Result<EngineStatus> {
+        Ok(EngineStatus {
+            device_id: self.state.device_id.clone(),
+            library_id: self.state.library_id.clone(),
+            bound_base_url: self.state.bound_base_url.clone(),
+            adapter: self.adapter.adapter_name().to_string(),
+            local_seq: self.state.local_seq,
+            min_seq: self.state.min_seq,
+            checkpoint_seq: self.state.checkpoint_seq,
+            gc_epoch: self.state.gc_epoch,
+            tracked_docs: self
+                .state
+                .base_docs
+                .keys()
+                .chain(self.state.remote_tips.keys())
+                .collect::<BTreeSet<_>>()
+                .len(),
+            pending_editor_resolutions: self.state.pending_resolutions.len(),
+            unresolved_concurrent_tips: self.state.count_unresolved_concurrent_tips(),
+            has_pending_journal: self.journal_path().exists(),
+            quota: self.client.quota_snapshot()?,
+        })
+    }
+
+    /// Inspect the remote WebDAV vault root without modifying anything.
+    pub fn probe_remote_vault(&mut self) -> Result<VaultProbe> {
+        let Some(root_entries) = self.client.propfind("")? else {
+            self.calibrate_clock_from_client();
+            return Ok(VaultProbe {
+                root_exists: false,
+                library_exists: false,
+                library_id: None,
+                adapter: None,
+                protocol_version: None,
+                peer_count: 0,
+                has_foreign_entries: false,
+                foreign_entries: Vec::new(),
+            });
+        };
+        self.calibrate_clock_from_client();
+
+        let mut foreign = Vec::new();
+        let mut saw_library = false;
+        let mut saw_heads = false;
+        for e in &root_entries {
+            match (e.is_dir, e.name.as_str()) {
+                (false, "library.json") => saw_library = true,
+                (true, "heads") => saw_heads = true,
+                (true, "commits" | "checkpoints" | "objects") => {}
+                _ => foreign.push(e.name.clone()),
+            }
+        }
+        let mut library_id = None;
+        let mut adapter = None;
+        let mut protocol_version = None;
+        if saw_library {
+            if let Some((bytes, _)) = self.client.get("library.json")? {
+                self.calibrate_clock_from_client();
+                let meta: LibraryMeta = serde_json::from_slice(&bytes).map_err(|e| {
+                    SyncError::Integrity(format!("corrupt remote library.json: {e}"))
+                })?;
+                library_id = Some(meta.library_id);
+                adapter = Some(meta.adapter);
+                protocol_version = Some(meta.version);
+            } else {
+                saw_library = false;
+            }
+        }
+        let mut peer_count = 0usize;
+        if saw_heads {
+            if let Some(heads) = self.client.propfind("heads")? {
+                self.calibrate_clock_from_client();
+                peer_count = heads
+                    .iter()
+                    .filter(|e| !e.is_dir && e.name.ends_with(".json"))
+                    .count();
+            }
+        }
+        foreign.sort();
+        Ok(VaultProbe {
+            root_exists: true,
+            library_exists: saw_library,
+            library_id,
+            adapter,
+            protocol_version,
+            peer_count,
+            has_foreign_entries: !foreign.is_empty(),
+            foreign_entries: foreign,
+        })
+    }
+
     fn state_path(&self) -> PathBuf {
         self.config.state_dir.join("state.json")
     }
@@ -456,6 +714,7 @@ impl SyncEngine {
     }
 
     fn save_state(&mut self) -> Result<()> {
+        self.state.prune_history(self.config.max_history_per_doc);
         self.state.last_hlc = self.hlc.last().clone();
         self.state.server_offset_ms = self.hlc.server_offset_ms();
         save_json_atomic(&self.state_path(), &self.state)?;
@@ -653,6 +912,7 @@ impl SyncEngine {
                         self.state.base_docs.insert(doc_id.clone(), rt);
                     } else if let Some(ref rs) = rt.snapshot {
                         let files = self.materialize_snapshot_files(rs, &scan.local_blob_index)?;
+                        self.adapter.validate_snapshot_files(rs, &files)?;
                         self.adapter.apply_snapshot(
                             &self.config.library_root,
                             &self.staging_root(),
@@ -695,6 +955,7 @@ impl SyncEngine {
                                 // Remote restored or edited while local was deleted -> pull back cleanly!
                                 let files =
                                     self.materialize_snapshot_files(rs, &scan.local_blob_index)?;
+                                self.adapter.validate_snapshot_files(rs, &files)?;
                                 self.adapter.apply_snapshot(
                                     &self.config.library_root,
                                     &self.staging_root(),
@@ -874,15 +1135,16 @@ impl SyncEngine {
                             continue;
                         }
                         let files = self.materialize_snapshot_files(&rs, &scan.local_blob_index)?;
+                        self.adapter.validate_snapshot_files(&rs, &files)?;
                         if loc.rel_path != rs.rel_path {
-                            self.adapter.apply_snapshot(
+                            apply_snapshot_moving_from(
+                                self.adapter.as_ref(),
                                 &self.config.library_root,
                                 &self.staging_root(),
+                                &loc.rel_path,
                                 &rs,
                                 &files,
                             )?;
-                            self.adapter
-                                .delete_local(&self.config.library_root, &loc.rel_path)?;
                             self.editor.on_refresh(RefreshEvent::Moved {
                                 doc_id: doc_id.clone(),
                                 from: loc.rel_path.clone(),
@@ -933,6 +1195,7 @@ impl SyncEngine {
                             }
                             let files =
                                 self.materialize_snapshot_files(&rs, &scan.local_blob_index)?;
+                            self.adapter.validate_snapshot_files(&rs, &files)?;
                             let mut merged_snap = rs.clone();
                             merged_snap.rel_path = loc.rel_path.clone();
                             self.adapter.apply_snapshot(
@@ -1052,16 +1315,15 @@ impl SyncEngine {
                                 loc.kind,
                                 &merged_files,
                             );
-                            self.adapter.apply_snapshot(
+                            self.adapter.validate_snapshot_files(&merged_snap, &merged_files)?;
+                            apply_snapshot_moving_from(
+                                self.adapter.as_ref(),
                                 &self.config.library_root,
                                 &self.staging_root(),
+                                &loc.rel_path,
                                 &merged_snap,
                                 &merged_files,
                             )?;
-                            if target_path != loc.rel_path {
-                                self.adapter
-                                    .delete_local(&self.config.library_root, &loc.rel_path)?;
-                            }
                             self.editor.on_refresh(RefreshEvent::Updated {
                                 doc_id: doc_id.clone(),
                                 rel_path: target_path.clone(),
@@ -1106,14 +1368,20 @@ impl SyncEngine {
                     }
 
                     // Deterministic 1 conflict copy + HLC winner resolution.
-                    let (winner_snap, winner_files, loser_snap, loser_files, loser_commit_key) =
+                    let (winner_snap, winner_files, loser_snap, loser_files, loser_commit_key, loser_label) =
                         if remote_wins {
+                            let fp16 = &loc.semantic_fp[..16.min(loc.semantic_fp.len())];
                             let local_key = format!(
-                                "{}:{}",
+                                "{}:{}:{fp16}",
                                 self.state.device_id,
                                 base_opt.as_ref().map(|b| b.commit_id.as_str()).unwrap_or("init")
                             );
-                            (rs.clone(), remote_files, loc.clone(), local_files, local_key)
+                            let label = if self.config.device_name.trim().is_empty() {
+                                self.state.device_id.clone()
+                            } else {
+                                self.config.device_name.trim().to_string()
+                            };
+                            (rs.clone(), remote_files, loc.clone(), local_files, local_key, label)
                         } else {
                             (
                                 loc.clone(),
@@ -1121,82 +1389,100 @@ impl SyncEngine {
                                 rs.clone(),
                                 remote_files,
                                 rt.commit_id.clone(),
+                                rt.device_id.clone(),
                             )
                         };
 
-                    let copy_id = deterministic_conflict_copy_id(&doc_id, &loser_commit_key);
-                    let copy_path = self
-                        .adapter
-                        .conflict_copy_path(&winner_snap.rel_path, &copy_id);
-
-                    // Write winner locally if remote won.
+                    // Write winner locally if remote won (APFS case-only move safe!).
                     if remote_wins {
-                        self.adapter.apply_snapshot(
+                        self.adapter.validate_snapshot_files(&winner_snap, &winner_files)?;
+                        apply_snapshot_moving_from(
+                            self.adapter.as_ref(),
                             &self.config.library_root,
                             &self.staging_root(),
+                            &loc.rel_path,
                             &winner_snap,
                             &winner_files,
                         )?;
-                        if winner_snap.rel_path != loc.rel_path {
-                            self.adapter
-                                .delete_local(&self.config.library_root, &loc.rel_path)?;
-                        }
                         self.editor.on_refresh(RefreshEvent::Updated {
                             doc_id: doc_id.clone(),
                             rel_path: winner_snap.rel_path.clone(),
                         });
                     }
 
-                    // Materialize conflict copy at most once (deterministic ID).
-                    if !self.state.created_conflict_copies.contains(&copy_id)
-                        && !scan.docs.contains_key(&copy_id)
-                    {
-                        let mut copy_snap = loser_snap.clone();
-                        copy_snap.doc_id = copy_id.clone();
-                        copy_snap.rel_path = copy_path.clone();
-                        self.adapter.apply_snapshot(
-                            &self.config.library_root,
-                            &self.staging_root(),
-                            &copy_snap,
-                            &loser_files,
-                        )?;
+                    // Materialize conflict copy at most once (deterministic ID) — NEVER for group metadata!
+                    if self.adapter.allows_conflict_copy(loc.kind) {
+                        let copy_id = deterministic_conflict_copy_id(&doc_id, &loser_commit_key);
+                        let copy_path = self
+                            .adapter
+                            .conflict_copy_path(&winner_snap.rel_path, &copy_id);
 
-                        let parent_group = copy_path
-                            .rsplit_once('/')
-                            .map(|(p, _)| p.to_string())
-                            .unwrap_or_default();
-                        let _ = self.adapter.insert_into_group_order(
-                            &self.config.library_root,
-                            &parent_group,
-                            &copy_path,
-                        );
-                        extra_group_updates.insert(parent_group.clone());
+                        if !self.state.created_conflict_copies.contains(&copy_id)
+                            && !scan.docs.contains_key(&copy_id)
+                        {
+                            let tagged_loser_files = self.adapter.prepare_conflict_copy_files(
+                                loc.kind,
+                                &loser_files,
+                                &loser_label,
+                            );
+                            let copy_snap = build_snapshot_from_files(
+                                &copy_id,
+                                &copy_path,
+                                loc.kind,
+                                &tagged_loser_files,
+                            );
+                            let _ = loser_snap;
+                            self.adapter.apply_snapshot(
+                                &self.config.library_root,
+                                &self.staging_root(),
+                                &copy_snap,
+                                &tagged_loser_files,
+                            )?;
 
-                        self.editor.on_refresh(RefreshEvent::ConflictCopyCreated {
-                            original_doc_id: doc_id.clone(),
-                            original_path: winner_snap.rel_path.clone(),
-                            copy_doc_id: copy_id.clone(),
-                            copy_path: copy_path.clone(),
-                            parent_group,
-                        });
+                            let parent_group = copy_path
+                                .rsplit_once('/')
+                                .map(|(p, _)| p.to_string())
+                                .unwrap_or_default();
+                            let _ = self.adapter.insert_into_group_order(
+                                &self.config.library_root,
+                                &parent_group,
+                                &copy_path,
+                            );
+                            extra_group_updates.insert(parent_group.clone());
 
-                        for bytes in loser_files.values() {
-                            outgoing_blobs.insert(sha256_hex(bytes), bytes.clone());
+                            self.editor.on_refresh(RefreshEvent::ConflictCopyCreated {
+                                original_doc_id: doc_id.clone(),
+                                original_path: winner_snap.rel_path.clone(),
+                                copy_doc_id: copy_id.clone(),
+                                copy_path: copy_path.clone(),
+                                parent_group,
+                            });
+
+                            for bytes in tagged_loser_files.values() {
+                                outgoing_blobs.insert(sha256_hex(bytes), bytes.clone());
+                            }
+                            let copy_hlc = self.hlc.tick();
+                            outgoing_entries.push(CommitEntry {
+                                doc_id: copy_id.clone(),
+                                op: CommitOp::Upsert,
+                                rel_path: copy_path.clone(),
+                                prev_path: None,
+                                snapshot: Some(copy_snap),
+                                parents: Vec::new(),
+                                hlc: copy_hlc,
+                                rollback_target: None,
+                                note: Some(format!("conflict-copy-of:{doc_id}")),
+                            });
+                            self.state.created_conflict_copies.insert(copy_id.clone());
+                            report.conflict_copies_created += 1;
+                            report.conflict_copies.push(ConflictCopyRecord {
+                                original_doc_id: doc_id.clone(),
+                                original_path: winner_snap.rel_path.clone(),
+                                copy_doc_id: copy_id,
+                                copy_path,
+                                source_label: loser_label,
+                            });
                         }
-                        let copy_hlc = self.hlc.tick();
-                        outgoing_entries.push(CommitEntry {
-                            doc_id: copy_id.clone(),
-                            op: CommitOp::Upsert,
-                            rel_path: copy_path,
-                            prev_path: None,
-                            snapshot: Some(copy_snap),
-                            parents: Vec::new(),
-                            hlc: copy_hlc,
-                            rollback_target: None,
-                            note: Some(format!("conflict-copy-of:{doc_id}")),
-                        });
-                        self.state.created_conflict_copies.insert(copy_id);
-                        report.conflict_copies_created += 1;
                     }
 
                     for bytes in winner_files.values() {
@@ -1283,6 +1569,7 @@ impl SyncEngine {
             report.published_commits = 1;
         }
 
+        report.remaining_concurrent_tips = self.state.count_unresolved_concurrent_tips();
         self.save_state()?;
         self.client.flush_budget()?;
         Ok(report)
@@ -1392,7 +1679,7 @@ impl SyncEngine {
                 let is_not_old_base = base_rel != Some(p.as_str());
                 scored.push(((is_complete, fp_differs, mtime_ms, is_not_old_base), p.clone()));
             }
-            scored.sort_by(|a, b| b.0.cmp(&a.0));
+            scored.sort_by_key(|a| std::cmp::Reverse(a.0));
             let keeper = scored[0].1.clone();
             for (_, p) in scored.into_iter().skip(1) {
                 if p == keeper {
@@ -1418,7 +1705,40 @@ impl SyncEngine {
     /// Bind to remote `library.json` with concurrent bind race convergence.
     /// Skipped completely once `state.library_id` is bound (0 redundant GETs!).
     fn ensure_bound(&mut self) -> Result<()> {
-        if self.state.library_id.is_some() {
+        let current_url = self.client.base_url_normalized();
+        if let Some(expected_lib) = self.state.library_id.clone() {
+            if let Some(prev_url) = self.state.bound_base_url.clone() {
+                if prev_url != current_url {
+                    let lib_resp = self.client.get("library.json")?;
+                    self.calibrate_clock_from_client();
+                    let Some((bytes, _)) = lib_resp else {
+                        return Err(SyncError::LibraryMismatch {
+                            expected: expected_lib,
+                            found: format!("missing library.json at {current_url}"),
+                        });
+                    };
+                    let meta: LibraryMeta = serde_json::from_slice(&bytes).map_err(|e| {
+                        SyncError::Integrity(format!("corrupt remote library.json: {e}"))
+                    })?;
+                    if meta.library_id != expected_lib {
+                        return Err(SyncError::LibraryMismatch {
+                            expected: expected_lib,
+                            found: meta.library_id,
+                        });
+                    }
+                    if meta.adapter != self.adapter.adapter_name() {
+                        return Err(SyncError::LibraryMismatch {
+                            expected: self.adapter.adapter_name().to_string(),
+                            found: meta.adapter,
+                        });
+                    }
+                    self.state.bound_base_url = Some(current_url);
+                    self.save_state()?;
+                }
+            } else {
+                // Migrate legacy state without bound_base_url (persisted on next save_state).
+                self.state.bound_base_url = Some(current_url);
+            }
             return Ok(());
         }
         let lib_resp = self.client.get("library.json")?;
@@ -1427,7 +1747,31 @@ impl SyncEngine {
             let meta: LibraryMeta = serde_json::from_slice(&bytes).map_err(|e| {
                 SyncError::Integrity(format!("corrupt remote library.json: {e}"))
             })?;
+            if meta.version > PROTOCOL_VERSION {
+                return Err(SyncError::Integrity(format!(
+                    "remote library protocol version {} is newer than supported {}",
+                    meta.version, PROTOCOL_VERSION
+                )));
+            }
+            if meta.adapter != self.adapter.adapter_name() {
+                return Err(SyncError::LibraryMismatch {
+                    expected: self.adapter.adapter_name().to_string(),
+                    found: meta.adapter,
+                });
+            }
+            if self.config.require_empty_local_on_join && self.state.local_seq == 0 {
+                let scan = self
+                    .adapter
+                    .scan(&self.config.library_root, &mut self.scan_cache)?;
+                if scan.docs.values().any(|d| d.kind != DocKind::Group) {
+                    return Err(SyncError::Paused(
+                        "local library is not empty; confirm migration before joining existing remote vault"
+                            .into(),
+                    ));
+                }
+            }
             self.state.library_id = Some(meta.library_id);
+            self.state.bound_base_url = Some(current_url);
             if meta.gc_epoch > 0 {
                 let prev = self.state.peer_gc_epochs.get("__library__").copied().unwrap_or(0);
                 if meta.gc_epoch > prev {
@@ -1452,6 +1796,20 @@ impl SyncEngine {
             }
         }
 
+        // Refuse to pollute a non-empty foreign remote folder (e.g. legacy V5 vault or user files).
+        if let Some(root_entries) = self.client.propfind("")? {
+            for e in root_entries {
+                let allowed_empty_v6_dir = e.is_dir
+                    && matches!(e.name.as_str(), "heads" | "commits" | "checkpoints" | "objects");
+                if !allowed_empty_v6_dir {
+                    return Err(SyncError::LibraryMismatch {
+                        expected: "empty-or-v6-vault".into(),
+                        found: format!("foreign remote entry: {}", e.name),
+                    });
+                }
+            }
+        }
+
         let candidate = LibraryMeta {
             version: PROTOCOL_VERSION,
             library_id: format!("lib-{}", Uuid::new_v4().simple()),
@@ -1469,7 +1827,14 @@ impl SyncEngine {
         })?;
         let winner: LibraryMeta = serde_json::from_slice(&final_bytes)
             .map_err(|e| SyncError::Integrity(format!("corrupt library.json after bind: {e}")))?;
+        if winner.adapter != self.adapter.adapter_name() {
+            return Err(SyncError::LibraryMismatch {
+                expected: self.adapter.adapter_name().to_string(),
+                found: winner.adapter,
+            });
+        }
         self.state.library_id = Some(winner.library_id);
+        self.state.bound_base_url = Some(current_url);
         if winner.gc_epoch > 0 {
             let prev = self.state.peer_gc_epochs.get("__library__").copied().unwrap_or(0);
             if winner.gc_epoch > prev {
@@ -1948,16 +2313,35 @@ impl SyncEngine {
         Ok(seq)
     }
 
+    /// Clock-skew-safe bounded garbage collection with default options.
+    pub fn run_gc(&mut self, min_object_age_secs: u64) -> Result<GcReport> {
+        self.run_gc_with_options(GcOptions {
+            min_object_age_secs,
+            keep_history_versions: 0,
+            prune_old_checkpoints: true,
+            max_local_blob_cache_bytes: None,
+        })
+    }
+
     /// Clock-skew-safe bounded garbage collection:
     /// 1. Raises `min_seq` in `heads/<device>.json` BEFORE deleting old commits.
-    /// 2. Never deletes objects whose server `Last-Modified` is missing, ahead of calibrated clock,
+    /// 2. Optionally prunes superseded checkpoints (`seq < checkpoint_seq`).
+    /// 3. Protects `base_docs`, `remote_tips`, `concurrent_tips`, and optional recent history blobs.
+    /// 4. Never deletes objects whose server `Last-Modified` is missing, ahead of calibrated clock,
     ///    or younger than `min_object_age_secs`.
-    /// 3. Increments `gc_epoch` in `heads/<device>.json` when deleting objects so peers invalidate `uploaded_blobs`.
-    pub fn run_gc(&mut self, min_object_age_secs: u64) -> Result<GcReport> {
+    /// 5. Increments `gc_epoch` in `heads/<device>.json` when deleting objects so peers invalidate `uploaded_blobs`.
+    /// 6. Optionally caps local blob cache size (never evicting live blobs).
+    pub fn run_gc_with_options(&mut self, opts: GcOptions) -> Result<GcReport> {
         let mut report = GcReport {
             new_min_seq: self.state.min_seq,
             new_gc_epoch: self.state.gc_epoch,
             ..Default::default()
+        };
+
+        let current_head_commit = if self.state.local_seq == 0 {
+            None
+        } else {
+            Some(format_commit_id(&self.state.device_id, self.state.local_seq))
         };
 
         // 1. Raise min_seq before deleting old commits!
@@ -1968,7 +2352,7 @@ impl SyncEngine {
                 let hlc = self.hlc.tick();
                 self.write_head_monotonic(
                     self.state.local_seq,
-                    Some(format_commit_id(&self.state.device_id, self.state.local_seq)),
+                    current_head_commit.clone(),
                     hlc,
                 )?;
                 report.new_min_seq = cp_seq;
@@ -1979,19 +2363,53 @@ impl SyncEngine {
                     report.deleted_commits += 1;
                 }
             }
+
+            // 1b. Prune superseded remote checkpoints strictly older than checkpoint_seq.
+            if opts.prune_old_checkpoints && cp_seq > 0 {
+                let cp_dir = format!("checkpoints/{}", self.state.device_id);
+                if let Some(entries) = self.client.propfind(&cp_dir)? {
+                    for e in entries {
+                        if e.is_dir || !e.name.ends_with(".json") {
+                            continue;
+                        }
+                        if let Ok(seq) = e.name.trim_end_matches(".json").parse::<u64>() {
+                            if seq < cp_seq {
+                                let p = checkpoint_remote_path(&self.state.device_id, seq)?;
+                                self.client.delete(&p)?;
+                                report.deleted_checkpoints += 1;
+                            }
+                        }
+                    }
+                }
+            }
         }
 
-        // 2. Collect live blob set from current tips & base docs.
+        // 2. Collect live blob set from current tips, base docs, concurrent sibling tips,
+        //    and optional recent history versions.
         let mut live_blobs: HashSet<String> = HashSet::new();
         for tip in self
             .state
             .base_docs
             .values()
             .chain(self.state.remote_tips.values())
+            .chain(self.state.concurrent_tips.values().flat_map(|v| v.iter()))
         {
             if let Some(ref snap) = tip.snapshot {
                 for f in &snap.files {
                     live_blobs.insert(f.sha256.clone());
+                }
+            }
+        }
+        if opts.keep_history_versions > 0 {
+            for list in self.state.history.values() {
+                let mut sorted: Vec<&HistoricalEntry> = list.iter().collect();
+                sorted.sort_by(|a, b| b.entry.hlc.cmp(&a.entry.hlc));
+                for h in sorted.into_iter().take(opts.keep_history_versions) {
+                    if let Some(ref snap) = h.entry.snapshot {
+                        for f in &snap.files {
+                            live_blobs.insert(f.sha256.clone());
+                        }
+                    }
                 }
             }
         }
@@ -2005,7 +2423,7 @@ impl SyncEngine {
                 Some(server_ms) => server_ms.min(self.hlc.calibrated_now_ms()),
                 None => self.hlc.calibrated_now_ms(),
             };
-            let min_age_ms = min_object_age_secs.saturating_mul(1000);
+            let min_age_ms = opts.min_object_age_secs.saturating_mul(1000);
 
             for shard in shards {
                 if !shard.is_dir {
@@ -2044,15 +2462,62 @@ impl SyncEngine {
                 .insert(self.state.device_id.clone(), self.state.gc_epoch);
             report.new_gc_epoch = self.state.gc_epoch;
             let hlc = self.hlc.tick();
-            self.write_head_monotonic(
-                self.state.local_seq,
-                Some(format_commit_id(&self.state.device_id, self.state.local_seq)),
-                hlc,
-            )?;
+            self.write_head_monotonic(self.state.local_seq, current_head_commit, hlc)?;
+        }
+
+        // 5. Optional bounded local blob cache pruning (never deletes live blobs).
+        if let Some(max_bytes) = opts.max_local_blob_cache_bytes {
+            report.pruned_local_cache_bytes = self.prune_local_blob_cache(max_bytes, &live_blobs);
         }
 
         self.save_state()?;
         Ok(report)
+    }
+
+    fn prune_local_blob_cache(&self, max_bytes: u64, live_blobs: &HashSet<String>) -> u64 {
+        let blobs_root = self.config.state_dir.join("blobs");
+        if !blobs_root.exists() {
+            return 0;
+        }
+        let mut total_bytes: u64 = 0;
+        let mut evictable: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
+        if let Ok(shards) = fs::read_dir(&blobs_root) {
+            for shard in shards.flatten() {
+                if let Ok(files) = fs::read_dir(shard.path()) {
+                    for f in files.flatten() {
+                        let p = f.path();
+                        let Ok(meta) = fs::metadata(&p) else {
+                            continue;
+                        };
+                        if !meta.is_file() {
+                            continue;
+                        }
+                        let len = meta.len();
+                        total_bytes = total_bytes.saturating_add(len);
+                        let sha = f.file_name().to_string_lossy().into_owned();
+                        if !live_blobs.contains(&sha) {
+                            let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+                            evictable.push((mtime, len, p));
+                        }
+                    }
+                }
+            }
+        }
+        if total_bytes <= max_bytes {
+            return 0;
+        }
+        evictable.sort_by_key(|(mtime, _, _)| *mtime);
+        let mut freed = 0u64;
+        for (_, len, path) in evictable {
+            if total_bytes <= max_bytes {
+                break;
+            }
+            if fs::remove_file(&path).is_ok() {
+                total_bytes = total_bytes.saturating_sub(len);
+                freed = freed.saturating_add(len);
+            }
+        }
+        freed
     }
 
     // ========================================================================
@@ -2140,23 +2605,49 @@ impl SyncEngine {
             .and_then(|s| s.docs.get(doc_id).map(|d| d.rel_path.clone()))
             .or_else(|| self.state.base_docs.get(doc_id).map(|b| b.rel_path.clone()));
 
-        // Apply rolled-back snapshot atomically to local library.
-        self.adapter.apply_snapshot(
-            &self.config.library_root,
-            &self.staging_root(),
-            &target_snap,
-            &ver.files,
-        )?;
+        let check_path = prev_local_path
+            .as_deref()
+            .unwrap_or(target_snap.rel_path.as_str());
+        if !self.editor.may_replace(doc_id, check_path) {
+            return Err(SyncError::Paused(format!(
+                "editor has unsaved changes for doc {doc_id}; rollback deferred"
+            )));
+        }
+
+        self.adapter
+            .validate_snapshot_files(&target_snap, &ver.files)?;
+
+        // Apply rolled-back snapshot atomically to local library (APFS case-only move safe!).
         if let Some(old_path) = prev_local_path {
             if old_path != target_snap.rel_path {
-                self.adapter
-                    .delete_local(&self.config.library_root, &old_path)?;
+                apply_snapshot_moving_from(
+                    self.adapter.as_ref(),
+                    &self.config.library_root,
+                    &self.staging_root(),
+                    &old_path,
+                    &target_snap,
+                    &ver.files,
+                )?;
                 self.editor.on_refresh(RefreshEvent::Moved {
                     doc_id: doc_id.to_string(),
                     from: old_path,
                     to: target_snap.rel_path.clone(),
                 });
+            } else {
+                self.adapter.apply_snapshot(
+                    &self.config.library_root,
+                    &self.staging_root(),
+                    &target_snap,
+                    &ver.files,
+                )?;
             }
+        } else {
+            self.adapter.apply_snapshot(
+                &self.config.library_root,
+                &self.staging_root(),
+                &target_snap,
+                &ver.files,
+            )?;
         }
         self.editor.on_refresh(RefreshEvent::Updated {
             doc_id: doc_id.to_string(),
@@ -2212,9 +2703,12 @@ fn save_json_atomic<T: Serialize>(path: &Path, val: &T) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("json.tmp");
-    let bytes = serde_json::to_vec_pretty(val)?;
-    fs::write(&tmp, bytes)?;
+    let tmp = path.with_extension(format!("json.{}.tmp", Uuid::new_v4()));
+    let bytes = serde_json::to_vec(val)?;
+    let mut f = fs::File::create(&tmp)?;
+    f.write_all(&bytes)?;
+    f.sync_all()?;
+    drop(f);
     fs::rename(&tmp, path)?;
     Ok(())
 }

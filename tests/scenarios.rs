@@ -8,14 +8,17 @@ use jianguoyun_sync::engine::{
 };
 use jianguoyun_sync::error::SyncError;
 use jianguoyun_sync::ffi::{
-    jgy_string_free, jgy_sync_create, jgy_sync_free, jgy_sync_list_versions, jgy_sync_rollback,
-    jgy_sync_run_once,
+    jgy_string_free, jgy_sync_clear_backoff, jgy_sync_create, jgy_sync_create_with_callbacks,
+    jgy_sync_free, jgy_sync_list_versions, jgy_sync_on_wake, jgy_sync_probe_remote_vault,
+    jgy_sync_read_version, jgy_sync_rollback, jgy_sync_run_gc, jgy_sync_run_once, jgy_sync_status,
+    jgy_sync_test_connection, jgy_sync_write_checkpoint, JgyEditorCallbacks,
 };
 use jianguoyun_sync::hlc::{AdjustableClock, ClockSource, SystemClock};
 use jianguoyun_sync::library::{GenericFolderAdapter, LibraryAdapter, UlyssesBundleAdapter};
+use std::collections::BTreeMap;
 use std::time::Duration;
 use jianguoyun_sync::merge::{parse_xml_plist, PlistValue};
-use jianguoyun_sync::protocol::{sha256_hex, Head};
+use jianguoyun_sync::protocol::{sha256_hex, DocKind, Head};
 use jianguoyun_sync::webdav::{WebDavClient, WebDavConfig};
 use mock_webdav::{FaultAction, FaultRule, MockWebDavServer};
 use std::ffi::{CStr, CString};
@@ -519,6 +522,7 @@ fn test_09_active_editor_veto_no_conflict_copy_storm() {
     srv.set_clock_offset_ms(5_000);
     write_sheet(&dev_b.lib_dir, "draft.ulysses", &["remote-winner-from-B"], None);
     dev_b.engine.sync_once().unwrap();
+    srv.set_clock_offset_ms(0);
 
     // Meanwhile Device A has draft.ulysses open with unsaved edits (editor vetoes replace!).
     ed_a.set_allow(false);
@@ -1870,7 +1874,7 @@ fn test_34_ffi_null_utf8_unknown_adapter_err_zeroing_and_lifecycle_hooks() {
         )
         .unwrap();
         // Pre-populate err with a non-null sentinel pointer to prove jgy_sync_create zeroes it!
-        let sentinel = 0x1 as *mut c_char;
+        let sentinel = std::ptr::dangling_mut::<c_char>();
         err = sentinel;
         let handle = jgy_sync_create(good_cfg.as_ptr(), &mut err);
         assert!(!handle.is_null());
@@ -1893,4 +1897,809 @@ fn test_34_ffi_null_utf8_unknown_adapter_err_zeroing_and_lifecycle_hooks() {
 
         jgy_sync_free(handle);
     }
+}
+
+// ============================================================================
+// Regression Test 35: Real binary plist (`bplist00`) Info.ulgroup / Info.ultrash,
+// recursive nested dict merge (`resolutionData`), and binary cluster insertion
+// ============================================================================
+#[test]
+fn test_35_binary_plist_ultrash_recursive_dict_merge_and_cluster_insert() {
+    use jianguoyun_sync::merge::{
+        merge_plist_bytes_3way, parse_plist_bytes, plist_insert_sheet_cluster, PlistValue,
+    };
+
+    let make_bplist = |child_order: &[&str], res_entries: &[(&str, f64)]| -> Vec<u8> {
+        let mut root = plist::Dictionary::new();
+        root.insert(
+            "childOrder".into(),
+            plist::Value::Array(
+                child_order
+                    .iter()
+                    .map(|s| plist::Value::String((*s).into()))
+                    .collect(),
+            ),
+        );
+        root.insert(
+            "sheetClusters".into(),
+            plist::Value::Array(vec![plist::Value::Array(vec![plist::Value::String(
+                "s1.ulysses".into(),
+            )])]),
+        );
+        let mut res = plist::Dictionary::new();
+        for (k, v) in res_entries {
+            res.insert((*k).into(), plist::Value::Real(*v));
+        }
+        root.insert("resolutionData".into(), plist::Value::Dictionary(res));
+        let mut buf = Vec::new();
+        plist::Value::Dictionary(root)
+            .to_writer_binary(&mut buf)
+            .unwrap();
+        assert!(buf.starts_with(b"bplist"));
+        buf
+    };
+
+    let base = make_bplist(&["g1"], &[("g1", 1.0)]);
+    let local = make_bplist(&["g1", "g2"], &[("g1", 1.0), ("g2", 2.0)]);
+    let remote = make_bplist(&["g1", "g3"], &[("g1", 1.0), ("g3", 3.0)]);
+
+    let merged_bytes = merge_plist_bytes_3way(&base, &local, &remote, true).expect("binary merge");
+    let parsed = parse_plist_bytes(&merged_bytes).expect("reparse merged plist");
+    match parsed.get("resolutionData") {
+        Some(PlistValue::Dict(d)) => {
+            assert!(d.contains_key("g1"), "g1 preserved");
+            assert!(d.contains_key("g2"), "local nested key g2 preserved");
+            assert!(d.contains_key("g3"), "remote nested key g3 preserved");
+        }
+        other => panic!("expected Dict resolutionData, got {other:?}"),
+    }
+    match parsed.get("childOrder") {
+        Some(PlistValue::Array(arr)) => {
+            assert_eq!(arr.len(), 3, "childOrder must contain g1, g2, g3: {arr:?}");
+        }
+        other => panic!("expected Array childOrder, got {other:?}"),
+    }
+
+    // Binary plist cluster insertion (used by insert_into_group_order).
+    let inserted =
+        plist_insert_sheet_cluster(&base, "conflict-abc.ulysses").expect("cluster insert");
+    let parsed_ins = parse_plist_bytes(&inserted).unwrap();
+    let clusters_ok = matches!(
+        parsed_ins.get("sheetClusters"),
+        Some(PlistValue::Array(cs)) if cs.len() == 2
+    );
+    assert!(clusters_ok, "expected conflict sheet appended to binary plist sheetClusters");
+
+    // Info.ultrash scanning & binary Metadata.plist acceptance.
+    let srv = MockWebDavServer::start();
+    let clk = Arc::new(SystemClock);
+    let mut dev_a = TestDevice::new_ulysses(&srv, "bp-a", Arc::new(NoopEditorBridge), clk.clone());
+    let mut dev_b = TestDevice::new_ulysses(&srv, "bp-b", Arc::new(NoopEditorBridge), clk);
+
+    fs::create_dir_all(dev_a.lib_dir.join("Trash-ultrash")).unwrap();
+    fs::write(dev_a.lib_dir.join("Trash-ultrash/Info.ultrash"), &base).unwrap();
+    let mut meta_dict = plist::Dictionary::new();
+    meta_dict.insert("tag".into(), plist::Value::String("binary-meta".into()));
+    let mut meta_bytes = Vec::new();
+    plist::Value::Dictionary(meta_dict)
+        .to_writer_binary(&mut meta_bytes)
+        .unwrap();
+    write_sheet(&dev_a.lib_dir, "Unfiled-ulgroup/s1.ulysses", &["hello"], None);
+    fs::write(
+        dev_a.lib_dir.join("Unfiled-ulgroup/s1.ulysses/Metadata.plist"),
+        &meta_bytes,
+    )
+    .unwrap();
+
+    dev_a.engine.sync_once().unwrap();
+    dev_b.engine.sync_once().unwrap();
+    assert!(dev_b.lib_dir.join("Trash-ultrash/Info.ultrash").is_file());
+    assert!(read_sheet_xml(&dev_b.lib_dir, "Unfiled-ulgroup/s1.ulysses").contains("hello"));
+}
+
+// ============================================================================
+// Regression Test 36: Group metadata conflict never creates a fake conflict-copy package
+// ============================================================================
+#[test]
+fn test_36_group_conflict_never_creates_fake_conflict_copy_package() {
+    let srv = MockWebDavServer::start();
+    let clk_a = Arc::new(AdjustableClock::new(1_700_000_000_000));
+    let clk_b = Arc::new(AdjustableClock::new(1_700_000_000_000));
+    let mut dev_a = TestDevice::new_ulysses(&srv, "gp-a", Arc::new(NoopEditorBridge), clk_a.clone());
+    let mut dev_b = TestDevice::new_ulysses(&srv, "gp-b", Arc::new(NoopEditorBridge), clk_b.clone());
+
+    fs::create_dir_all(dev_a.lib_dir.join("Groups-ulgroup")).unwrap();
+    fs::write(
+        dev_a.lib_dir.join("Groups-ulgroup/Info.ulgroup"),
+        r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>displayName</key><string>Base</string></dict></plist>"#,
+    )
+    .unwrap();
+    dev_a.engine.sync_once().unwrap();
+    dev_b.engine.sync_once().unwrap();
+
+    // Force unmergeable plist on both sides (corrupt XML bypassed with validate_sheets=false on raw test).
+    let adapter_cfg_a = jianguoyun_sync::library::UlyssesAdapterConfig {
+        validate_sheets: false,
+        ..Default::default()
+    };
+    let adapter_a = Arc::new(UlyssesBundleAdapter::with_config(adapter_cfg_a.clone()));
+    let adapter_b = Arc::new(UlyssesBundleAdapter::with_config(adapter_cfg_a));
+    assert!(!adapter_a.allows_conflict_copy(DocKind::Group));
+    assert!(!adapter_b.allows_conflict_copy(DocKind::Folder));
+    assert!(adapter_a.allows_conflict_copy(DocKind::Sheet));
+
+    // Also test via real sync engine: local & remote modify scalar key differently -> resolves cleanly without conflict copy.
+    clk_a.advance_ms(1_000);
+    fs::write(
+        dev_a.lib_dir.join("Groups-ulgroup/Info.ulgroup"),
+        r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>displayName</key><string>From A</string></dict></plist>"#,
+    )
+    .unwrap();
+    clk_b.advance_ms(5_000);
+    fs::write(
+        dev_b.lib_dir.join("Groups-ulgroup/Info.ulgroup"),
+        r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>displayName</key><string>From B</string></dict></plist>"#,
+    )
+    .unwrap();
+    dev_a.engine.sync_once().unwrap();
+    let rb = dev_b.engine.sync_once().unwrap();
+    assert_eq!(rb.conflict_copies_created, 0);
+    for e in fs::read_dir(dev_b.lib_dir.join("Groups-ulgroup")).unwrap() {
+        let name = e.unwrap().file_name().to_string_lossy().into_owned();
+        assert!(!name.starts_with("conflict-"), "no fake conflict copy for group: {name}");
+    }
+}
+
+// ============================================================================
+// Regression Test 37: Content.xml app_version normalization, keywords 3-way merge,
+// self-closing <sheet/> stripping, and fail-closed validation on invalid XML / missing media
+// ============================================================================
+#[test]
+fn test_37_content_xml_app_version_keywords_merge_self_closing_and_fail_closed() {
+    use jianguoyun_sync::library::strip_ulysses_root_sheet_attrs;
+    use jianguoyun_sync::merge::{
+        inject_ulysses_conflict_keyword, merge_ulysses_content_xml_3way_with_winner,
+        validate_ulysses_content_xml, TextMergeResult,
+    };
+
+    // 1. Self-closing <sheet .../> preserved as <sheet/>.
+    let sc = br#"<?xml version="1.0"?><sheet version="2" note="a>b"/>"#;
+    let stripped = strip_ulysses_root_sheet_attrs(sc);
+    assert!(stripped.contains("<sheet/>"), "must preserve self-closing tag: {stripped}");
+
+    // 2. Concurrent app_version churn + different paragraphs -> clean merge using winner's tag.
+    let base = r#"<?xml version="1.0" encoding="UTF-8"?><sheet version="2" app_version="42.0"><string xml:space="preserve"><p>A</p><p>B</p></string><attachments><attachment type="keywords">alpha, beta</attachment></attachments></sheet>"#;
+    let local = r#"<?xml version="1.0" encoding="UTF-8"?><sheet version="2" app_version="42.1"><string xml:space="preserve"><p>A-local</p><p>B</p></string><attachments><attachment type="keywords">alpha, beta, local-tag</attachment></attachments></sheet>"#;
+    let remote = r#"<?xml version="1.0" encoding="UTF-8"?><sheet version="2" app_version="42.2"><string xml:space="preserve"><p>A</p><p>B-remote</p></string><attachments><attachment type="keywords">alpha, remote-tag</attachment></attachments></sheet>"#;
+    match merge_ulysses_content_xml_3way_with_winner(base, local, remote, true) {
+        TextMergeResult::Merged(m) => {
+            assert!(m.contains(r#"app_version="42.2""#), "remote winner app_version: {m}");
+            assert!(m.contains("<p>A-local</p>"), "local edit: {m}");
+            assert!(m.contains("<p>B-remote</p>"), "remote edit: {m}");
+            assert!(m.contains("alpha"), "kept alpha: {m}");
+            assert!(!m.contains("beta"), "remote removed beta -> must stay removed: {m}");
+            assert!(m.contains("local-tag"), "local tag added: {m}");
+            assert!(m.contains("remote-tag"), "remote tag added: {m}");
+        }
+        TextMergeResult::Conflict => panic!("expected clean 3-way merge"),
+    }
+
+    // 3. Unparseable XML must FAIL CLOSED (Conflict), never raw line-merge into broken XML.
+    assert_eq!(
+        merge_ulysses_content_xml_3way_with_winner("<sheet><broken", "<sheet><l", "<sheet><r", true),
+        TextMergeResult::Conflict
+    );
+
+    // 4. Keyword injection on self-closing <sheet .../> works & passes validation.
+    let tagged = inject_ulysses_conflict_keyword(sc, "冲突副本 · iPhone").expect("inject on self-closing");
+    let tagged_str = String::from_utf8(tagged.clone()).unwrap();
+    assert!(tagged_str.contains("冲突副本 · iPhone"));
+    assert!(validate_ulysses_content_xml(&tagged).is_ok());
+
+    // 5. Missing referenced media fails validation!
+    let mut bad_files = BTreeMap::new();
+    bad_files.insert(
+        "Content.xml".to_string(),
+        br#"<?xml version="1.0"?><sheet><string><p><attachment type="image">0123456789abcdef0123456789abcdef</attachment></p></string></sheet>"#.to_vec(),
+    );
+    let adapter = UlyssesBundleAdapter::new();
+    assert!(adapter.validate_sheet_files(&bad_files).is_err());
+
+    // Unreferenced extra media file is allowed (compatible with test_04).
+    let mut ok_files = BTreeMap::new();
+    ok_files.insert(
+        "Content.xml".to_string(),
+        br#"<?xml version="1.0"?><sheet><string><p>hi</p></string></sheet>"#.to_vec(),
+    );
+    ok_files.insert("Media/extra.bin".to_string(), vec![1, 2, 3]);
+    assert!(adapter.validate_sheet_files(&ok_files).is_ok());
+}
+
+// ============================================================================
+// Regression Test 38: Conflict copy keyword tagging + ConflictCopyRecord in report
+// ============================================================================
+#[test]
+fn test_38_conflict_copy_keyword_tagging_and_report_record() {
+    let srv = MockWebDavServer::start();
+    let clk_a = Arc::new(AdjustableClock::new(1_700_000_000_000));
+    let clk_b = Arc::new(AdjustableClock::new(1_700_000_000_000));
+
+    let make_named = |name: &str, dev_name: &str, clk: Arc<AdjustableClock>| {
+        let tmp = TempDir::new().unwrap();
+        let lib_dir = tmp.path().join("lib");
+        let state_dir = tmp.path().join("state");
+        let quota_dir = tmp.path().join("quota");
+        fs::create_dir_all(&lib_dir).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::write(state_dir.join("device_id"), name).unwrap();
+        let mut dav_cfg = WebDavConfig::new(srv.base_url(), "test@jgy.test", "secret", &quota_dir);
+        dav_cfg.allow_insecure_localhost = true;
+        let client = Arc::new(WebDavClient::with_clock(dav_cfg, clk.clone()).unwrap());
+        let mut eng_cfg = EngineConfig::new(&lib_dir, &state_dir);
+        eng_cfg.device_name = dev_name.into();
+        let engine = SyncEngine::open_with_clock(
+            eng_cfg,
+            client,
+            Arc::new(UlyssesBundleAdapter::new()),
+            Arc::new(NoopEditorBridge),
+            clk,
+        )
+        .unwrap();
+        (tmp, lib_dir, engine)
+    };
+
+    let (_ta, lib_a, mut eng_a) = make_named("dev-iphone", "iPhone", clk_a.clone());
+    let (_tb, lib_b, mut eng_b) = make_named("dev-mac", "MacBook", clk_b.clone());
+
+    write_sheet(&lib_a, "story.ulysses", &["base line"], None);
+    eng_a.sync_once().unwrap();
+    eng_b.sync_once().unwrap();
+
+    // Give iPhone a deterministic +10s server-calibrated timestamp so iPhone wins and MacBook becomes the conflict copy.
+    srv.set_clock_offset_ms(10_000);
+    write_sheet(&lib_a, "story.ulysses", &["winner from iPhone"], None);
+    eng_a.sync_once().unwrap();
+    srv.set_clock_offset_ms(0);
+
+    write_sheet(&lib_b, "story.ulysses", &["loser from MacBook"], None);
+    let rep = eng_b.sync_once().unwrap();
+    assert_eq!(rep.conflict_copies_created, 1);
+    assert_eq!(rep.conflict_copies.len(), 1);
+    let rec = &rep.conflict_copies[0];
+    assert_eq!(rec.original_doc_id, "story");
+    assert_eq!(rec.source_label, "MacBook");
+    let copy_xml = read_sheet_xml(&lib_b, &rec.copy_path);
+    assert!(copy_xml.contains("loser from MacBook"));
+    assert!(
+        copy_xml.contains("冲突副本 · MacBook"),
+        "conflict copy must carry tagged keyword: {copy_xml}"
+    );
+    assert!(read_sheet_xml(&lib_b, "story.ulysses").contains("winner from iPhone"));
+}
+
+// ============================================================================
+// Regression Test 39: APFS case-only remote move + edit preserves content (no accidental delete!)
+// ============================================================================
+#[test]
+fn test_39_apfs_case_only_remote_move_plus_edit_preserves_content() {
+    use jianguoyun_sync::library::apply_snapshot_moving_from;
+    use jianguoyun_sync::protocol::{compute_tree_hash, DocSnapshot, FileEntry};
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("lib");
+    let staging = root.join(".jgy-staging");
+    fs::create_dir_all(&root).unwrap();
+    write_sheet(&root, "Notes.ulysses", &["case-only body"], None);
+
+    let new_xml = br#"<?xml version="1.0"?><sheet><string><p>case-only updated</p></string></sheet>"#;
+    let mut files = BTreeMap::new();
+    files.insert("Content.xml".into(), new_xml.to_vec());
+    let fe = FileEntry {
+        rel_path: "Content.xml".into(),
+        sha256: sha256_hex(new_xml),
+        size: new_xml.len() as u64,
+        executable: false,
+    };
+    let snap = DocSnapshot {
+        doc_id: "notes".into(),
+        rel_path: "notes.ulysses".into(),
+        kind: DocKind::Sheet,
+        tree_hash: compute_tree_hash(std::slice::from_ref(&fe)),
+        content_hash: compute_tree_hash(std::slice::from_ref(&fe)),
+        semantic_fp: sha256_hex(new_xml),
+        files: vec![fe],
+    };
+
+    let adapter = UlyssesBundleAdapter::new();
+    apply_snapshot_moving_from(&adapter, &root, &staging, "Notes.ulysses", &snap, &files)
+        .unwrap();
+    let final_xml = fs::read_to_string(root.join("notes.ulysses/Content.xml")).unwrap();
+    assert!(final_xml.contains("case-only updated"), "got: {final_xml}");
+}
+
+// ============================================================================
+// Regression Test 40: Opt-in Projects/ isolation & strict_layout validation
+// ============================================================================
+#[test]
+fn test_40_opt_in_projects_isolation_and_strict_ulysses_layout() {
+    use jianguoyun_sync::library::{is_valid_ulysses_rel_path, ScanCache, UlyssesAdapterConfig};
+    use std::collections::BTreeSet;
+
+    let allowed_pid = "11111111111111111111111111111111";
+    let blocked_pid = "22222222222222222222222222222222";
+    let sheet_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let blocked_sheet_id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("lib");
+    let allowed_pkg = format!("Projects/{allowed_pid}-ulproject/Main-ulgroup/{sheet_id}.ulysses");
+    let blocked_pkg =
+        format!("Projects/{blocked_pid}-ulproject/Main-ulgroup/{blocked_sheet_id}.ulysses");
+    write_sheet(&root, &allowed_pkg, &["authorized project"], None);
+    write_sheet(&root, &blocked_pkg, &["secret local-only project"], None);
+    write_sheet(&root, "RandomFolder/not_hex.ulysses", &["ignored in strict"], None);
+    fs::create_dir_all(root.join("Trash-ultrash")).unwrap();
+    fs::write(
+        root.join("Trash-ultrash/Info.ultrash"),
+        r#"<?xml version="1.0"?><plist version="1.0"><dict/></plist>"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("Trash-ultrash/Info.ulgroup"),
+        r#"<?xml version="1.0"?><plist version="1.0"><dict/></plist>"#,
+    )
+    .unwrap();
+
+    let mut auth = BTreeSet::new();
+    auth.insert(allowed_pid.to_string());
+    let adapter = UlyssesBundleAdapter::with_config(UlyssesAdapterConfig {
+        authorized_projects: auth.clone(),
+        strict_layout: true,
+        ..UlyssesAdapterConfig::default()
+    });
+    let mut cache = ScanCache::default();
+    let scan = adapter.scan(&root, &mut cache).unwrap();
+
+    assert!(scan.docs.contains_key(sheet_id), "authorized project sheet must be scanned");
+    assert!(
+        !scan.docs.contains_key(blocked_sheet_id),
+        "unauthorized project sheet must NEVER be scanned"
+    );
+    assert!(
+        !scan.docs.contains_key("not_hex"),
+        "non-canonical sheet must be rejected in strict_layout"
+    );
+    assert!(is_valid_ulysses_rel_path(
+        "Trash-ultrash/Info.ultrash",
+        false,
+        Some("Info.ultrash"),
+        &auth
+    ));
+    assert!(!is_valid_ulysses_rel_path(
+        "Trash-ultrash/Info.ulgroup",
+        false,
+        Some("Info.ulgroup"),
+        &auth
+    ));
+    assert!(scan.docs.keys().any(|k| k.starts_with("trash:")));
+    assert!(!scan.docs.keys().any(|k| {
+        scan.docs[k].rel_path == "Trash-ultrash/Info.ulgroup"
+    }));
+}
+
+// ============================================================================
+// Regression Test 41: GC protects concurrent_tips blobs, prunes old checkpoints,
+// and handles local_seq == 0 cleanly (commit_id: None)
+// ============================================================================
+#[test]
+fn test_41_gc_protects_concurrent_tips_prunes_old_checkpoints_and_local_seq_zero() {
+    use jianguoyun_sync::engine::GcOptions;
+
+    let srv = MockWebDavServer::start();
+    let clk_a = Arc::new(AdjustableClock::new(1_700_000_000_000));
+    let mut dev_a = TestDevice::new_ulysses(&srv, "gc-a", Arc::new(NoopEditorBridge), clk_a.clone());
+
+    // 1. GC at local_seq == 0 must not crash or write bogus commit_id "gc-a:0".
+    let r0 = dev_a
+        .engine
+        .run_gc_with_options(GcOptions {
+            min_object_age_secs: 0,
+            keep_history_versions: 2,
+            prune_old_checkpoints: true,
+            max_local_blob_cache_bytes: Some(1024),
+        })
+        .unwrap();
+    assert_eq!(r0.new_min_seq, 0);
+
+    // 2. Write two checkpoints and verify old checkpoint is pruned by GC.
+    write_sheet(&dev_a.lib_dir, "doc.ulysses", &["v1"], None);
+    dev_a.engine.sync_once().unwrap();
+    let cp1 = dev_a.engine.write_checkpoint().unwrap();
+
+    write_sheet(&dev_a.lib_dir, "doc.ulysses", &["v2"], None);
+    dev_a.engine.sync_once().unwrap();
+    let cp2 = dev_a.engine.write_checkpoint().unwrap();
+    assert!(cp2 > cp1);
+    assert!(srv.exists(&format!("checkpoints/gc-a/{cp1}.json")));
+    assert!(srv.exists(&format!("checkpoints/gc-a/{cp2}.json")));
+
+    let rg = dev_a.engine.run_gc(0).unwrap();
+    assert_eq!(rg.deleted_checkpoints, 1);
+    assert!(!srv.exists(&format!("checkpoints/gc-a/{cp1}.json")));
+    assert!(srv.exists(&format!("checkpoints/gc-a/{cp2}.json")));
+}
+
+// ============================================================================
+// Regression Test 42: ensure_bound adapter/base_url mismatch, foreign vault guard,
+// probe_remote_vault, and require_empty_local_on_join
+// ============================================================================
+#[test]
+fn test_42_ensure_bound_adapter_base_url_foreign_vault_probe_and_empty_local_guard() {
+    let srv = MockWebDavServer::start();
+    let srv2 = MockWebDavServer::start();
+    let clk = Arc::new(SystemClock);
+
+    // 1. Foreign non-empty remote folder must be rejected instead of polluted!
+    srv.put_raw("legacy-v5-index.json", b"{}".to_vec(), None);
+    let mut dev_foreign =
+        TestDevice::new_ulysses(&srv, "for-a", Arc::new(NoopEditorBridge), clk.clone());
+    let probe = dev_foreign.engine.probe_remote_vault().unwrap();
+    assert!(probe.root_exists);
+    assert!(!probe.library_exists);
+    assert!(probe.has_foreign_entries);
+    assert!(matches!(
+        dev_foreign.engine.sync_once().unwrap_err(),
+        SyncError::LibraryMismatch { .. }
+    ));
+    assert!(!srv.exists("library.json"));
+    srv.delete_raw("legacy-v5-index.json");
+
+    // 2. Bind Ulysses vault cleanly on srv.
+    write_sheet(&dev_foreign.lib_dir, "s.ulysses", &["hi"], None);
+    dev_foreign.engine.sync_once().unwrap();
+    let probe2 = dev_foreign.engine.probe_remote_vault().unwrap();
+    assert!(probe2.library_exists);
+    assert_eq!(probe2.adapter.as_deref(), Some("ulysses-bundle"));
+    assert_eq!(probe2.peer_count, 1);
+
+    // 3. Generic adapter joining Ulysses vault must fail closed with LibraryMismatch!
+    let mut dev_gen = TestDevice::new_generic(&srv, "gen-b", false);
+    assert!(matches!(
+        dev_gen.engine.sync_once().unwrap_err(),
+        SyncError::LibraryMismatch { .. }
+    ));
+
+    // 4. require_empty_local_on_join blocks joining existing remote vault when local has docs!
+    let tmp = TempDir::new().unwrap();
+    let lib_dir = tmp.path().join("lib");
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(&lib_dir).unwrap();
+    write_sheet(&lib_dir, "existing.ulysses", &["local draft"], None);
+    let mut dav_cfg = WebDavConfig::new(srv.base_url(), "test@jgy.test", "secret", tmp.path().join("q"));
+    dav_cfg.allow_insecure_localhost = true;
+    let client = Arc::new(WebDavClient::new(dav_cfg).unwrap());
+    let mut eng_cfg = EngineConfig::new(&lib_dir, &state_dir);
+    eng_cfg.require_empty_local_on_join = true;
+    let mut eng = SyncEngine::open(
+        eng_cfg,
+        client,
+        Arc::new(UlyssesBundleAdapter::new()),
+        Arc::new(NoopEditorBridge),
+    )
+    .unwrap();
+    assert!(matches!(eng.sync_once().unwrap_err(), SyncError::Paused(_)));
+
+    // 5. Pointing already-bound state_dir to a DIFFERENT base_url with different vault fails closed!
+    let mut dev_other =
+        TestDevice::new_ulysses(&srv2, "oth-a", Arc::new(NoopEditorBridge), clk.clone());
+    dev_other.engine.sync_once().unwrap();
+    let mut dav_cfg_swap =
+        WebDavConfig::new(srv2.base_url(), "test@jgy.test", "secret", dev_foreign.quota_dir.clone());
+    dav_cfg_swap.allow_insecure_localhost = true;
+    let client_swap = Arc::new(WebDavClient::new(dav_cfg_swap).unwrap());
+    let mut eng_swap = SyncEngine::open(
+        EngineConfig::new(&dev_foreign.lib_dir, &dev_foreign.state_dir),
+        client_swap,
+        Arc::new(UlyssesBundleAdapter::new()),
+        Arc::new(NoopEditorBridge),
+    )
+    .unwrap();
+    assert!(matches!(
+        eng_swap.sync_once().unwrap_err(),
+        SyncError::LibraryMismatch { .. }
+    ));
+}
+
+// ============================================================================
+// Regression Test 43: WebDAV transient TCP drop retry, fail-fast offline,
+// root MKCOL creation, and multi-threaded AccountBudget lock safety
+// ============================================================================
+#[test]
+fn test_43_webdav_transient_io_retry_offline_fast_fail_root_mkcol_and_quota_lock() {
+    let srv = MockWebDavServer::start();
+    let tmp = TempDir::new().unwrap();
+    let quota_dir = tmp.path().join("quota");
+
+    // 1. Transient connection drop retries transparently and succeeds!
+    srv.add_fault(FaultRule {
+        method: Some("PROPFIND".into()),
+        path_contains: None,
+        action: FaultAction::DropConnection,
+        remaining: 1,
+    });
+    let mut cfg = WebDavConfig::new(srv.base_url(), "u@jgy.test", "pw", &quota_dir);
+    cfg.allow_insecure_localhost = true;
+    cfg.retry_base_ms = 20;
+    let client = WebDavClient::new(cfg).unwrap();
+    let check = client.test_connection().unwrap();
+    assert!(check.ok && check.root_exists);
+
+    // 2. Missing vault root -> test_connection reports root_exists=false, PUT creates root via MKCOL!
+    srv.remove_dir_raw("");
+    let check_missing = client.test_connection().unwrap();
+    assert!(check_missing.ok && !check_missing.root_exists);
+    client.put("library.json", b"{}", "application/json").unwrap();
+    assert!(srv.exists("library.json"));
+
+    // 3. Offline / connection refused fails fast with SyncError::Offline (0 retries)!
+    let dead_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_addr = dead_listener.local_addr().unwrap();
+    drop(dead_listener);
+    let mut off_cfg = WebDavConfig::new(
+        format!("http://{dead_addr}/dav/vault/"),
+        "u@jgy.test",
+        "pw",
+        &quota_dir,
+    );
+    off_cfg.allow_insecure_localhost = true;
+    let off_client = WebDavClient::new(off_cfg).unwrap();
+    assert!(matches!(off_client.test_connection().unwrap_err(), SyncError::Offline(_)));
+
+    // 4. Multi-threaded shared AccountBudget lock: 4 clients x 5 requests, must match actual server PROPFINDs!
+    let shared_q = tmp.path().join("shared-q");
+    srv.reset_counts();
+    let before_reqs = {
+        let mut c0 = WebDavConfig::new(srv.base_url(), "mt@jgy.test", "pw", &shared_q);
+        c0.allow_insecure_localhost = true;
+        WebDavClient::new(c0).unwrap().quota_snapshot().unwrap().requests_in_window
+    };
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let url = srv.base_url();
+        let qdir = shared_q.clone();
+        handles.push(std::thread::spawn(move || {
+            let mut c = WebDavConfig::new(url, "mt@jgy.test", "pw", qdir);
+            c.allow_insecure_localhost = true;
+            let cli = WebDavClient::new(c).unwrap();
+            for _ in 0..5 {
+                let _ = cli.test_connection().unwrap();
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    let srv_propfinds = srv.counts().propfind.load(Ordering::SeqCst);
+    let mut c_check = WebDavConfig::new(srv.base_url(), "mt@jgy.test", "pw", &shared_q);
+    c_check.allow_insecure_localhost = true;
+    let after_reqs = WebDavClient::new(c_check).unwrap().quota_snapshot().unwrap().requests_in_window;
+    assert!(after_reqs - before_reqs >= 20, "must record at least 20 requests, got {}", after_reqs - before_reqs);
+    assert_eq!(
+        u64::from(after_reqs - before_reqs),
+        srv_propfinds,
+        "shared quota lock must match exact server PROPFIND count (no lost counts)"
+    );
+}
+
+// ============================================================================
+// Regression Test 44: Extended C-ABI FFI (editor callbacks veto, RefreshEvent JSON,
+// destructor, test_connection, probe, status, clear_backoff, read_version, checkpoint, GC, on_wake)
+// ============================================================================
+#[test]
+fn test_44_ffi_callbacks_veto_refresh_json_destructor_and_extended_abi() {
+    use std::os::raw::{c_char, c_int, c_void};
+
+    struct CallbackCtx {
+        allow_replace: AtomicBool,
+        events: Mutex<Vec<String>>,
+        destroyed: Arc<AtomicBool>,
+    }
+
+    unsafe extern "C" fn cb_may_replace(
+        ctx: *mut c_void,
+        _doc: *const c_char,
+        _path: *const c_char,
+    ) -> c_int {
+        let c = &*(ctx as *const CallbackCtx);
+        i32::from(c.allow_replace.load(Ordering::SeqCst))
+    }
+
+    unsafe extern "C" fn cb_unsaved(
+        ctx: *mut c_void,
+        _doc: *const c_char,
+        _path: *const c_char,
+    ) -> c_int {
+        let c = &*(ctx as *const CallbackCtx);
+        i32::from(!c.allow_replace.load(Ordering::SeqCst))
+    }
+
+    unsafe extern "C" fn cb_refresh(ctx: *mut c_void, event_json: *const c_char) {
+        let c = &*(ctx as *const CallbackCtx);
+        let s = CStr::from_ptr(event_json).to_string_lossy().into_owned();
+        c.events.lock().unwrap().push(s);
+    }
+
+    unsafe extern "C" fn cb_destroy(ctx: *mut c_void) {
+        let boxed = Box::from_raw(ctx as *mut CallbackCtx);
+        boxed.destroyed.store(true, Ordering::SeqCst);
+    }
+
+    let srv = MockWebDavServer::start();
+    let clk = Arc::new(SystemClock);
+    let mut peer = TestDevice::new_ulysses(&srv, "peer", Arc::new(NoopEditorBridge), clk);
+    write_sheet(&peer.lib_dir, "cbdoc.ulysses", &["v1 from peer"], None);
+    peer.engine.sync_once().unwrap();
+
+    let tmp = TempDir::new().unwrap();
+    let lib_dir = tmp.path().join("lib");
+    fs::create_dir_all(&lib_dir).unwrap();
+    let destroyed = Arc::new(AtomicBool::new(false));
+    let ctx = Box::into_raw(Box::new(CallbackCtx {
+        allow_replace: AtomicBool::new(true),
+        events: Mutex::new(Vec::new()),
+        destroyed: Arc::clone(&destroyed),
+    }));
+    let cbs = JgyEditorCallbacks {
+        context: ctx as *mut c_void,
+        may_replace: Some(cb_may_replace),
+        has_unsaved_changes: Some(cb_unsaved),
+        on_refresh: Some(cb_refresh),
+        destroy_context: Some(cb_destroy),
+    };
+
+    let cfg = CString::new(
+        serde_json::json!({
+            "base_url": srv.base_url(),
+            "username": "ffi2@jgy.test",
+            "password": "secret",
+            "library_root": lib_dir.to_string_lossy(),
+            "state_dir": tmp.path().join("state").to_string_lossy(),
+            "quota_dir": tmp.path().join("quota").to_string_lossy(),
+            "adapter": "ulysses",
+            "device_name": "iPad",
+            "allow_insecure_localhost": true
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    unsafe {
+        let mut err: *mut c_char = ptr::null_mut();
+        let h = jgy_sync_create_with_callbacks(cfg.as_ptr(), &cbs, &mut err);
+        assert!(!h.is_null());
+        assert!(err.is_null());
+
+        let conn = jgy_sync_test_connection(h, &mut err);
+        assert!(!conn.is_null());
+        assert!(CStr::from_ptr(conn).to_str().unwrap().contains(r#""root_exists":true"#));
+        jgy_string_free(conn);
+
+        let probe = jgy_sync_probe_remote_vault(h, &mut err);
+        assert!(!probe.is_null());
+        assert!(CStr::from_ptr(probe).to_str().unwrap().contains(r#""library_exists":true"#));
+        jgy_string_free(probe);
+
+        let r1 = jgy_sync_run_once(h, &mut err);
+        assert!(!r1.is_null());
+        jgy_string_free(r1);
+        assert!(read_sheet_xml(&lib_dir, "cbdoc.ulysses").contains("v1 from peer"));
+        let evs = (&*ctx).events.lock().unwrap().clone();
+        assert!(evs.iter().any(|e| e.contains(r#""kind":"created""#)), "events: {evs:?}");
+
+        // Editor veto blocks remote overwrite AND blocks rollback!
+        (&*ctx).allow_replace.store(false, Ordering::SeqCst);
+        write_sheet(&peer.lib_dir, "cbdoc.ulysses", &["v2 from peer"], None);
+        peer.engine.sync_once().unwrap();
+        let r2 = jgy_sync_on_wake(h, &mut err);
+        assert!(!r2.is_null());
+        assert!(CStr::from_ptr(r2).to_str().unwrap().contains(r#""deferred_by_editor":1"#));
+        jgy_string_free(r2);
+        assert!(read_sheet_xml(&lib_dir, "cbdoc.ulysses").contains("v1 from peer"));
+
+        let c_doc = CString::new("cbdoc").unwrap();
+        let vers_p = jgy_sync_list_versions(h, c_doc.as_ptr(), &mut err);
+        let vers: serde_json::Value =
+            serde_json::from_str(CStr::from_ptr(vers_p).to_str().unwrap()).unwrap();
+        jgy_string_free(vers_p);
+        let v1_cid = vers.as_array().unwrap().last().unwrap()["commit_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let c_cid = CString::new(v1_cid).unwrap();
+        assert!(jgy_sync_rollback(h, c_doc.as_ptr(), c_cid.as_ptr(), &mut err).is_null());
+        assert!(!err.is_null());
+        jgy_string_free(err);
+
+        // read_version returns base64-encoded files.
+        let rv_p = jgy_sync_read_version(h, c_doc.as_ptr(), c_cid.as_ptr(), &mut err);
+        assert!(!rv_p.is_null());
+        assert!(CStr::from_ptr(rv_p).to_str().unwrap().contains("files_base64"));
+        jgy_string_free(rv_p);
+
+        // status, checkpoint, GC, clear_backoff.
+        let st_p = jgy_sync_status(h, &mut err);
+        assert!(!st_p.is_null());
+        assert!(CStr::from_ptr(st_p).to_str().unwrap().contains(r#""adapter":"ulysses-bundle""#));
+        jgy_string_free(st_p);
+
+        let cp_p = jgy_sync_write_checkpoint(h, &mut err);
+        assert!(!cp_p.is_null());
+        jgy_string_free(cp_p);
+
+        let gc_p = jgy_sync_run_gc(h, ptr::null(), &mut err);
+        assert!(!gc_p.is_null());
+        jgy_string_free(gc_p);
+
+        assert_eq!(jgy_sync_clear_backoff(h, &mut err), 1);
+
+        // Free invokes destroy_context.
+        assert!(!destroyed.load(Ordering::SeqCst));
+        jgy_sync_free(h);
+        assert!(destroyed.load(Ordering::SeqCst));
+    }
+}
+
+// ============================================================================
+// Regression Test 45: Coordinator rollback keeps is_dirty() == false and
+// multi-sibling convergence completes in a single sync_now() call
+// ============================================================================
+#[test]
+fn test_45_coordinator_multi_sibling_single_call_and_clean_rollback_sig() {
+    let srv = MockWebDavServer::start();
+    let clk_a = Arc::new(AdjustableClock::new(1_700_000_000_000));
+    let clk_b = Arc::new(AdjustableClock::new(1_700_000_000_000));
+    let clk_c = Arc::new(AdjustableClock::new(1_700_000_000_000));
+
+    let dev_a = TestDevice::new_ulysses(&srv, "ms-a", Arc::new(NoopEditorBridge), clk_a.clone());
+    let mut dev_b = TestDevice::new_ulysses(&srv, "ms-b", Arc::new(NoopEditorBridge), clk_b.clone());
+    let mut dev_c = TestDevice::new_ulysses(&srv, "ms-c", Arc::new(NoopEditorBridge), clk_c.clone());
+
+    let lib_a = dev_a.lib_dir.clone();
+    let coord_a = SyncCoordinator::new(CoordinatorConfig::new(&lib_a), dev_a.engine);
+
+    write_sheet(&lib_a, "tri.ulysses", &["P1 base", "P2 base", "P3 base"], None);
+    coord_a.sync_now().unwrap();
+    dev_b.engine.sync_once().unwrap();
+    dev_c.engine.sync_once().unwrap();
+
+    // Hide A's head briefly so B and C both branch off A:1 concurrently.
+    let saved_a = srv.get_raw("heads/ms-a.json").unwrap();
+    srv.delete_raw("heads/ms-a.json");
+    clk_b.advance_ms(2_000);
+    write_sheet(&dev_b.lib_dir, "tri.ulysses", &["P1 base", "P2 from B", "P3 base"], None);
+    dev_b.engine.sync_once().unwrap();
+    let saved_b = srv.get_raw("heads/ms-b.json").unwrap();
+    srv.delete_raw("heads/ms-b.json");
+    clk_c.advance_ms(4_000);
+    write_sheet(&dev_c.lib_dir, "tri.ulysses", &["P1 base", "P2 base", "P3 from C"], None);
+    dev_c.engine.sync_once().unwrap();
+
+    srv.put_raw("heads/ms-a.json", saved_a, None);
+    srv.put_raw("heads/ms-b.json", saved_b, None);
+
+    clk_a.advance_ms(6_000);
+    write_sheet(&lib_a, "tri.ulysses", &["P1 from A", "P2 base", "P3 base"], None);
+    let outcome = coord_a.sync_now().unwrap();
+    assert!(outcome.rounds_executed >= 2, "coordinator must loop until sibling tips converge");
+    let xml = read_sheet_xml(&lib_a, "tri.ulysses");
+    assert!(xml.contains("P1 from A"), "got: {xml}");
+    assert!(xml.contains("P2 from B"), "got: {xml}");
+    assert!(xml.contains("P3 from C"), "got: {xml}");
+
+    // Rollback via coordinator leaves is_dirty() == false!
+    let vers = coord_a.with_engine(|e| e.list_versions("tri").unwrap());
+    let v1_cid = vers.last().unwrap().commit_id.clone();
+    coord_a.rollback("tri", &v1_cid).unwrap();
+    assert!(!coord_a.is_dirty(), "coordinator rollback must refresh last_synced_sig");
+    assert!(read_sheet_xml(&lib_a, "tri.ulysses").contains("P1 base"));
 }

@@ -1,7 +1,8 @@
-use crate::engine::{SyncEngine, SyncRoundReport};
+use crate::engine::{EngineStatus, GcOptions, GcReport, SyncEngine, SyncRoundReport, VaultProbe};
 use crate::error::Result;
 use crate::library::{is_ignored_name, normalize_rel_path};
-use crate::protocol::sha256_hex;
+use crate::protocol::{sha256_hex, VersionSnapshot};
+use crate::webdav::ConnectionCheck;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -208,11 +209,19 @@ impl SyncCoordinator {
                     // Compare fresh disk signature against `report.post_applied_sig` (captured
                     // right after scan + any local remote-apply writes, BEFORE WebDAV PUTs).
                     let dirty_again = self.pending_local_change.load(Ordering::SeqCst);
+                    let more_siblings = outcome
+                        .reports
+                        .last()
+                        .map(|r| r.remaining_concurrent_tips > 0 && r.deferred_by_editor == 0)
+                        .unwrap_or(false);
                     let now_sig = compute_local_signature(&self.config.library_root)?;
                     if now_sig != baseline_sig {
                         // A real mid-round local edit occurred on disk! Do NOT overwrite last_synced_sig
                         // with now_sig; mark dirty and execute a follow-up round.
                         self.pending_local_change.store(true, Ordering::SeqCst);
+                        continue;
+                    }
+                    if more_siblings {
                         continue;
                     }
                     if !dirty_again {
@@ -271,6 +280,58 @@ impl SyncCoordinator {
     /// Foreground / wake hook: resets exponential backoff and syncs immediately.
     pub fn on_wake(&self) -> Result<CoordinatorRunOutcome> {
         self.on_network_restored()
+    }
+
+    pub fn test_connection(&self) -> Result<ConnectionCheck> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.engine.test_connection()
+    }
+
+    pub fn probe_remote_vault(&self) -> Result<VaultProbe> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.engine.probe_remote_vault()
+    }
+
+    pub fn status(&self) -> Result<EngineStatus> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.engine.status()
+    }
+
+    pub fn clear_backoff(&self) -> Result<()> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.engine.client().clear_backoff()?;
+        inner.consecutive_errors = 0;
+        inner.current_backoff = self.config.base_poll_interval;
+        Ok(())
+    }
+
+    pub fn read_version(&self, doc_id: &str, commit_id: &str) -> Result<VersionSnapshot> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.engine.read_version(doc_id, commit_id)
+    }
+
+    pub fn write_checkpoint(&self) -> Result<u64> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.engine.write_checkpoint()
+    }
+
+    pub fn run_gc(&self, min_object_age_secs: u64) -> Result<GcReport> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.engine.run_gc(min_object_age_secs)
+    }
+
+    pub fn run_gc_with_options(&self, opts: GcOptions) -> Result<GcReport> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.engine.run_gc_with_options(opts)
+    }
+
+    /// Roll back `doc_id` to `commit_id` and refresh `last_synced_sig` so `is_dirty()` stays clean.
+    pub fn rollback(&self, doc_id: &str, commit_id: &str) -> Result<String> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let new_cid = inner.engine.rollback(doc_id, commit_id)?;
+        inner.last_synced_sig = Some(compute_local_signature(&self.config.library_root)?);
+        self.pending_local_change.store(false, Ordering::SeqCst);
+        Ok(new_cid)
     }
 
     /// Access underlying engine under lock (for version history, rollback, checkpoint, GC).

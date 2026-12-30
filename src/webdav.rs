@@ -8,7 +8,7 @@ use quick_xml::Reader;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -158,6 +158,85 @@ struct QuotaState {
     block_reason: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct QuotaSnapshot {
+    pub account_id: String,
+    pub window_start_s: u64,
+    pub requests_in_window: u32,
+    pub max_requests_per_30m: u32,
+    pub day_start_s: u64,
+    pub bytes_today: u64,
+    pub max_bytes_per_day: u64,
+    pub blocked_until_s: Option<u64>,
+    pub block_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ConnectionCheck {
+    pub ok: bool,
+    pub root_exists: bool,
+    pub status: u16,
+    pub server_date_ms: Option<u64>,
+}
+
+/// Cross-process / cross-vault advisory lockfile using atomic `create_new`.
+/// Automatically clears stale locks older than 30 seconds.
+struct QuotaFileLock {
+    path: PathBuf,
+}
+
+impl QuotaFileLock {
+    fn acquire(quota_path: &Path) -> Result<Self> {
+        let lock_path = quota_path.with_extension("json.lock");
+        let mut delay_ms = 5u64;
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&lock_path)
+            {
+                Ok(mut f) => {
+                    let _ = writeln!(f, "{}", std::process::id());
+                    return Ok(Self { path: lock_path });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    // Recover stale lock left behind by a crashed process.
+                    if let Ok(meta) = fs::metadata(&lock_path) {
+                        if let Ok(modified) = meta.modified() {
+                            if modified.elapsed().unwrap_or_default() > Duration::from_secs(30) {
+                                let _ = fs::remove_file(&lock_path);
+                                continue;
+                            }
+                        }
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        // Fail closed rather than silently corrupting shared quota state.
+                        return Err(SyncError::QuotaExceeded {
+                            account: lock_path.display().to_string(),
+                            reason: "timed out acquiring shared account quota lock".into(),
+                        });
+                    }
+                    thread::sleep(Duration::from_millis(delay_ms));
+                    delay_ms = (delay_ms * 2).min(50);
+                }
+                Err(e) => {
+                    return Err(SyncError::QuotaExceeded {
+                        account: lock_path.display().to_string(),
+                        reason: format!("failed to create quota lockfile: {e}"),
+                    });
+                }
+            }
+        }
+    }
+}
+
+impl Drop for QuotaFileLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
 struct AccountBudget {
     account_id: String,
     quota_path: PathBuf,
@@ -199,6 +278,7 @@ impl AccountBudget {
         fs::create_dir_all(quota_dir)?;
         let hash = sha256_hex(account_id.as_bytes());
         let quota_path = quota_dir.join(format!("quota-{}.json", &hash[..16]));
+        let _lock = QuotaFileLock::acquire(&quota_path)?;
         let mut quarantined = false;
         let state = if quota_path.exists() {
             match fs::read_to_string(&quota_path)
@@ -207,8 +287,6 @@ impl AccountBudget {
             {
                 Some(s) => s,
                 None => {
-                    // Quarantine corrupt quota file and recover with conservative initial state
-                    // instead of permanently bricking sync.
                     Self::quarantine_corrupt_quota(&quota_path, now_s);
                     quarantined = true;
                     Self::fresh_state(account_id.clone(), now_s)
@@ -226,9 +304,25 @@ impl AccountBudget {
             dirty_ops: 0,
         };
         if quarantined {
-            let _ = me.save();
+            let _ = me.save_unlocked();
         }
         Ok(me)
+    }
+
+    fn snapshot(&mut self, now_s: u64) -> Result<QuotaSnapshot> {
+        let _lock = QuotaFileLock::acquire(&self.quota_path)?;
+        self.reload_if_newer(now_s)?;
+        Ok(QuotaSnapshot {
+            account_id: self.account_id.clone(),
+            window_start_s: self.state.window_start_s,
+            requests_in_window: self.state.requests_in_window,
+            max_requests_per_30m: self.max_requests_per_30m,
+            day_start_s: self.state.day_start_s,
+            bytes_today: self.state.bytes_today,
+            max_bytes_per_day: self.max_bytes_per_day,
+            blocked_until_s: self.state.blocked_until_s,
+            block_reason: self.state.block_reason.clone(),
+        })
     }
 
     fn reload_if_newer(&mut self, now_s: u64) -> Result<()> {
@@ -240,7 +334,7 @@ impl AccountBudget {
                 Some(d) => d,
                 None => {
                     Self::quarantine_corrupt_quota(&self.quota_path, now_s);
-                    self.save()?;
+                    self.save_unlocked()?;
                     return Ok(());
                 }
             };
@@ -273,7 +367,7 @@ impl AccountBudget {
         Ok(())
     }
 
-    fn save(&mut self) -> Result<()> {
+    fn save_unlocked(&mut self) -> Result<()> {
         let tmp = self.quota_path.with_extension(format!(
             "json.{}.{}.tmp",
             std::process::id(),
@@ -301,23 +395,29 @@ impl AccountBudget {
         Ok(())
     }
 
+    fn save(&mut self, now_s: u64) -> Result<()> {
+        let _lock = QuotaFileLock::acquire(&self.quota_path)?;
+        self.reload_if_newer(now_s)?;
+        self.save_unlocked()
+    }
+
     fn charge_downloaded_bytes(&mut self, now_s: u64, bytes: u64) -> Result<()> {
         if bytes == 0 {
             return Ok(());
         }
+        let _lock = QuotaFileLock::acquire(&self.quota_path)?;
+        self.reload_if_newer(now_s)?;
         if now_s.saturating_sub(self.state.day_start_s) >= 86400 {
             self.state.day_start_s = now_s;
             self.state.bytes_today = 0;
         }
         self.state.bytes_today = self.state.bytes_today.saturating_add(bytes);
         self.dirty_ops += 1;
-        if self.dirty_ops >= 4 || !self.quota_path.exists() {
-            self.save()?;
-        }
-        Ok(())
+        self.save_unlocked()
     }
 
     fn check_and_consume(&mut self, now_s: u64, bytes: u64) -> Result<()> {
+        let _lock = QuotaFileLock::acquire(&self.quota_path)?;
         self.reload_if_newer(now_s)?;
 
         if let Some(until) = self.state.blocked_until_s {
@@ -363,25 +463,25 @@ impl AccountBudget {
         self.state.requests_in_window += 1;
         self.state.bytes_today = self.state.bytes_today.saturating_add(bytes);
         self.dirty_ops += 1;
-        // Persist immediately on first op or every 4 ops to balance safety & I/O.
-        if self.dirty_ops >= 4 || !self.quota_path.exists() {
-            self.save()?;
-        }
-        Ok(())
+        // Persist immediately under the cross-vault lock so concurrent vaults never lose counts.
+        self.save_unlocked()
     }
 
     fn record_backoff(&mut self, now_s: u64, retry_after_secs: u64, reason: String) -> Result<()> {
+        let _lock = QuotaFileLock::acquire(&self.quota_path)?;
+        self.reload_if_newer(now_s)?;
         // No artificial 900s cap: honor the server's full Retry-After!
         let until = now_s.saturating_add(retry_after_secs.max(1));
         self.state.blocked_until_s = Some(until);
         self.state.block_reason = Some(reason);
-        self.save()
+        self.save_unlocked()
     }
 
     fn clear_backoff(&mut self) -> Result<()> {
+        let _lock = QuotaFileLock::acquire(&self.quota_path)?;
         self.state.blocked_until_s = None;
         self.state.block_reason = None;
-        self.save()
+        self.save_unlocked()
     }
 }
 
@@ -487,7 +587,16 @@ impl WebDavClient {
 
     pub fn flush_budget(&self) -> Result<()> {
         let mut b = self.budget.lock().unwrap_or_else(|e| e.into_inner());
-        b.save()
+        b.save(self.now_s())
+    }
+
+    pub fn quota_snapshot(&self) -> Result<QuotaSnapshot> {
+        let mut b = self.budget.lock().unwrap_or_else(|e| e.into_inner());
+        b.snapshot(self.now_s())
+    }
+
+    pub fn base_url_normalized(&self) -> String {
+        self.base_url.as_str().to_string()
     }
 
     pub fn clear_backoff(&self) -> Result<()> {
@@ -678,9 +787,23 @@ impl WebDavClient {
                         kind,
                         ureq::ErrorKind::Dns | ureq::ErrorKind::ConnectionFailed
                     ) || msg.contains("Connection refused")
-                        || msg.contains("Network is unreachable");
+                        || msg.contains("Network is unreachable")
+                        || msg.contains("No route to host")
+                        || msg.contains("Host is unreachable");
                     if is_offline {
                         return Err(SyncError::Offline(msg));
+                    }
+                    let is_transient = matches!(kind, ureq::ErrorKind::Io)
+                        || msg.contains("Connection reset")
+                        || msg.contains("Broken pipe")
+                        || msg.contains("Timed out")
+                        || msg.contains("timed out")
+                        || msg.contains("UnexpectedEof")
+                        || msg.contains("unexpected eof");
+                    if is_transient && attempt < self.config.max_retries {
+                        attempt += 1;
+                        self.sleep_jitter(attempt, None);
+                        continue;
                     }
                     return Err(SyncError::Integrity(format!("transport error: {msg}")));
                 }
@@ -757,6 +880,48 @@ impl WebDavClient {
             }
         }
         Ok(())
+    }
+
+    /// `PROPFIND` Depth 0 on a remote directory (always sends trailing slash).
+    /// Returns `(status, Option<Vec<PropEntry>>)` where `404` maps to `(404, None)`.
+    pub fn propfind_depth_0(&self, rel_dir: &str) -> Result<(u16, Option<Vec<PropEntry>>)> {
+        let url = self.resolve_url(rel_dir, true)?;
+        self.counters.propfind.fetch_add(1, Ordering::SeqCst);
+        let resp = self.send_with_retries(
+            "PROPFIND",
+            &url,
+            &[
+                ("Depth", "0"),
+                ("Content-Type", "application/xml; charset=utf-8"),
+            ],
+            Some(PROPFIND_BODY.as_bytes()),
+            None,
+        )?;
+        let status = resp.status();
+        if status == 404 {
+            return Ok((404, None));
+        }
+        if status != 207 && status != 200 {
+            return Err(SyncError::Http {
+                status,
+                message: format!("PROPFIND Depth:0 {rel_dir} returned {status}"),
+            });
+        }
+        let body = read_full_body(resp)?;
+        let parsed_url = Url::parse(&url).map_err(|e| SyncError::Config(e.to_string()))?;
+        let entries = parse_multistatus(&body, parsed_url.path())?;
+        Ok((status, Some(entries)))
+    }
+
+    /// Lightweight connectivity and credential check against the configured vault root.
+    pub fn test_connection(&self) -> Result<ConnectionCheck> {
+        let (status, entries) = self.propfind_depth_0("")?;
+        Ok(ConnectionCheck {
+            ok: true,
+            root_exists: entries.is_some(),
+            status,
+            server_date_ms: self.last_server_date_ms(),
+        })
     }
 
     /// `PROPFIND` Depth 1 on a remote directory (always sends trailing slash).
@@ -890,12 +1055,23 @@ impl WebDavClient {
             if matches!(status, 200 | 201 | 204) {
                 return Ok(resp.header("ETag").map(|s| s.to_string()));
             }
-            if matches!(status, 404 | 409) && !retried_mkcol && !parent.is_empty() {
-                // Stale MKCOL cache! Invalidate, recreate parent hierarchy, and retry once.
-                self.invalidate_mkcol_cache();
-                self.ensure_dir(parent)?;
-                retried_mkcol = true;
-                continue;
+            if matches!(status, 404 | 409) && !retried_mkcol {
+                if !parent.is_empty() {
+                    // Stale MKCOL cache! Invalidate, recreate parent hierarchy, and retry once.
+                    self.invalidate_mkcol_cache();
+                    self.ensure_dir(parent)?;
+                    retried_mkcol = true;
+                    continue;
+                } else {
+                    // Vault root itself may not exist yet: try MKCOL on base_url once.
+                    let root_url = self.resolve_url("", true)?;
+                    self.counters.mkcol.fetch_add(1, Ordering::SeqCst);
+                    let mk_resp = self.send_with_retries("MKCOL", &root_url, &[], None, None)?;
+                    if matches!(mk_resp.status(), 200 | 201 | 204 | 405) {
+                        retried_mkcol = true;
+                        continue;
+                    }
+                }
             }
             return Err(SyncError::Http {
                 status,

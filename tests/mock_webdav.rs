@@ -27,6 +27,8 @@ pub enum FaultAction {
     TruncateGet { send_bytes: usize },
     /// Return corrupted bytes on GET (same length, flipped first byte).
     CorruptGet,
+    /// Immediately drop the TCP connection before sending any HTTP response (simulates transient reset/EOF).
+    DropConnection,
 }
 
 #[derive(Debug, Clone)]
@@ -47,6 +49,8 @@ pub struct ServerCounts {
     pub delete: AtomicU64,
 }
 
+type PutHook = Arc<dyn Fn(&str) + Send + Sync>;
+
 #[derive(Default)]
 struct ServerState {
     dirs: BTreeSet<String>,
@@ -55,7 +59,7 @@ struct ServerState {
     weak_etags: bool,
     omit_etags: bool,
     propfind_cap: Option<usize>,
-    on_put_hook: Option<Arc<dyn Fn(&str) + Send + Sync>>,
+    on_put_hook: Option<PutHook>,
 }
 
 pub struct MockWebDavServer {
@@ -170,7 +174,7 @@ impl MockWebDavServer {
         self.state.lock().unwrap().dirs.remove(&norm);
     }
 
-    pub fn set_on_put_hook(&self, hook: Option<Arc<dyn Fn(&str) + Send + Sync>>) {
+    pub fn set_on_put_hook(&self, hook: Option<PutHook>) {
         self.state.lock().unwrap().on_put_hook = hook;
     }
 
@@ -300,6 +304,7 @@ fn handle_conn(
 
     let mut content_length: usize = 0;
     let mut chunked = false;
+    let mut depth_header = String::new();
     loop {
         let mut line = String::new();
         let n = reader.read_line(&mut line)?;
@@ -313,6 +318,8 @@ fn handle_conn(
                 content_length = vl.parse().unwrap_or(0);
             } else if kl == "transfer-encoding" && vl.to_ascii_lowercase().contains("chunked") {
                 chunked = true;
+            } else if kl == "depth" {
+                depth_header = vl.to_string();
             }
         }
     }
@@ -431,6 +438,10 @@ fn handle_conn(
                     return Ok(());
                 }
             }
+            FaultAction::DropConnection => {
+                drop(stream);
+                return Ok(());
+            }
         }
     }
 
@@ -439,6 +450,9 @@ fn handle_conn(
             let mut st = state.lock().unwrap();
             if st.dirs.contains(&rel_path) {
                 write_simple(&mut stream, 405, &date_hdr, &[], None, None)?;
+            } else if rel_path.is_empty() {
+                st.dirs.insert(rel_path);
+                write_simple(&mut stream, 201, &date_hdr, &[], None, None)?;
             } else {
                 let parent = rel_path.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
                 if !st.dirs.contains(parent) {
@@ -529,7 +543,11 @@ fn handle_conn(
                 ));
 
                 let mut rows = 0usize;
-                let cap = st.propfind_cap.unwrap_or(usize::MAX);
+                let cap = if depth_header == "0" {
+                    0
+                } else {
+                    st.propfind_cap.unwrap_or(usize::MAX)
+                };
 
                 // Immediate child dirs
                 for d in &st.dirs {
